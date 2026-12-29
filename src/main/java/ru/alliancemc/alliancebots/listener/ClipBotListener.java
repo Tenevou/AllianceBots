@@ -18,7 +18,6 @@ import org.bukkit.event.entity.PlayerDeathEvent;
 import org.bukkit.event.player.PlayerChangedWorldEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import ru.alliancemc.alliancebots.AllianceBotsPlugin;
-import ru.alliancemc.alliancebots.bot.BotMode;
 import ru.alliancemc.alliancebots.bot.ClipBotTrait;
 
 public final class ClipBotListener implements Listener {
@@ -34,7 +33,7 @@ public final class ClipBotListener implements Listener {
             return;
         }
         ClipBotTrait bot = event.getNPC().getTrait(ClipBotTrait.class);
-        if (shouldCancelFightDamage(event, bot)) {
+        if (bot.isRetired() || shouldCancelFightDamage(event, bot)) {
             event.setCancelled(true);
             event.setDamage(0.0D);
             return;
@@ -48,12 +47,12 @@ public final class ClipBotListener implements Listener {
             return;
         }
         ClipBotTrait bot = event.getNPC().getTrait(ClipBotTrait.class);
-        if (shouldCancelFightDamage(event, bot)) {
+        if (bot.isRetired() || shouldCancelFightDamage(event, bot)) {
             event.setCancelled(true);
             event.setDamage(0.0D);
             return;
         }
-        if (bot.getMode() == BotMode.FIGHT && event.getCause() == EntityDamageEvent.DamageCause.FALL) {
+        if (event.getCause() == EntityDamageEvent.DamageCause.FALL) {
             event.setCancelled(true);
             event.setDamage(0.0D);
             if (event.getNPC().isSpawned() && event.getNPC().getEntity() != null) {
@@ -107,10 +106,7 @@ public final class ClipBotListener implements Listener {
             return;
         }
         ClipBotTrait bot = npc.getTrait(ClipBotTrait.class);
-        if (bot.getMode() != BotMode.FIGHT) {
-            return;
-        }
-        if (shouldCancelFightDamage(event, bot)) {
+        if (bot.isRetired() || shouldCancelFightDamage(event, bot)) {
             event.setCancelled(true);
             event.setDamage(0.0D);
             return;
@@ -146,9 +142,7 @@ public final class ClipBotListener implements Listener {
             return;
         }
         ClipBotTrait bot = npc.getTrait(ClipBotTrait.class);
-        if (bot.getMode() != BotMode.FIGHT) {
-            return;
-        }
+        if (bot.isRetired()) return;
         event.setDeathMessage(null);
         event.getDrops().clear();
         event.setDroppedExp(0);
@@ -180,7 +174,7 @@ public final class ClipBotListener implements Listener {
     }
 
     private boolean shouldCancelFightDamage(NPCDamageEvent event, ClipBotTrait bot) {
-        if (bot.getMode() != BotMode.FIGHT || !event.getNPC().isSpawned()
+        if (!event.getNPC().isSpawned()
                 || !(event.getNPC().getEntity() instanceof Player)) {
             return false;
         }
@@ -208,7 +202,7 @@ public final class ClipBotListener implements Listener {
     }
 
     private boolean shouldCancelFightDamage(EntityDamageEvent event, ClipBotTrait bot) {
-        if (bot.getMode() != BotMode.FIGHT || bot.getNPC() == null || !bot.getNPC().isSpawned()
+        if (bot.getNPC() == null || !bot.getNPC().isSpawned()
                 || !(bot.getNPC().getEntity() instanceof Player)) {
             return false;
         }

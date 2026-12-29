@@ -1,10 +1,15 @@
 package ru.alliancemc.alliancebots.bot;
 
-import java.util.Random;
 import java.util.Locale;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Random;
+import java.util.UUID;
 import net.citizensnpcs.api.CitizensAPI;
 import net.citizensnpcs.api.ai.Navigator;
+import net.citizensnpcs.api.ai.NavigatorParameters;
+import net.citizensnpcs.api.ai.PathStrategy;
 import net.citizensnpcs.api.npc.NPC;
 import net.citizensnpcs.util.PlayerAnimation;
 import org.bukkit.configuration.file.FileConfiguration;
@@ -24,9 +29,11 @@ public final class FightBotController {
     private final RotationController rotationController;
     private final AttackController attackController;
     private final KnockbackController knockbackController;
+    private final MovementController movementController;
+    private final BlockCollisionResolver blockCollisionResolver;
+    private final StuckDetector stuckDetector;
+    private final RoutePlanner routePlanner;
     private final Random random = new Random();
-    private int retargetCooldown;
-    private int pathRetargetCooldown;
     private int targetRefreshTicks;
     private int strafeTicks;
     private int strafeDirection = 1;
@@ -39,25 +46,107 @@ public final class FightBotController {
     private int lastReleaseTicks;
     private int buildCooldownTicks;
     private int buildCombatLockTicks;
+    private int supportPlaceTicks;
+    private int supportPlaceDelayTicks;
+    private int buildSelectedSlot = -1;
+    private int buildPreviousSlot = -1;
+    private int buildSelectionTicks;
+    private int breakTicks;
+    private int breakCooldownTicks;
+    private int breakPreviousSlot = -1;
+    private int debugMovementTicks;
+    private int towerBlocksPlaced;
+    private int towerStartBlockY;
+    private int bridgeBlocksPlaced;
+    private int movementLockTicks;
+    private int edgeDetourTicks;
     private int stuckTicks;
+    private int routePlanCooldown;
+    private int routeNoProgressTicks;
     private boolean forwardMovementEnabled = true;
     private boolean sprintState = true;
     private boolean sTapActive;
-    private Location lastMoveLocation;
+    private boolean towerActive;
+    private boolean bridgeActive;
+    private Vector lockedMovementDirection;
+    private Vector edgeDetourDirection;
+    private Vector lastEdgeDetourDirection;
+    private Location controlledLandingLocation;
+    private int controlledLandingDrop = -1;
+    private int controlledLandingTicks;
+    private Location lastStableGroundLocation;
+    private long lastStableGroundTick = -1L;
+    private boolean previouslyStableSupport;
+    private Location fallOriginLocation;
+    private String fallOriginDecision = "none";
+    private String fallOriginPathSafety = "none";
+    private Location localStepDestination;
+    private int localStepTicks;
+    private String localStepReason = "none";
+    private final List<String> recentLocalStepBlocks = new ArrayList<String>();
+    private Block breakTarget;
+    private BotState observedState = BotState.IDLE;
+    private long stateEnteredTick = -1L;
+    private long lastObservedTick;
+    private long lastHorizontalMovementTick = -1L;
+    private Location lastMovementLocation;
+    private List<Location> routeWaypoints = Collections.emptyList();
+    private Location patrolGoal;
+    private long nextPatrol;
+    private Location routeOrigin;
+    private Location jumpLanding;
+    private long takeoffTick;
+    private int routeWaypointIndex;
+    private long routeWaypointStartedTick = -1L;
+    private Location routePlanTargetLocation;
+    private UUID routeProgressTargetId;
+    private double routeBestDistance = -1.0D;
+    private long routeLastProgressTick = -1L;
+    private long currentTick;
+    private String routeStatus = "inactive";
+    private String movementDecision = "none";
+    private String aimOwner = "TARGET";
+    private String pathJumpAssist = "none";
+    private String pathStepSafety = "none";
+    private int pathJumpCount;
+    private int emptyNavigatorPathTicks;
+    private int emptyPathFallbackCount;
+    private int consecutiveEmptyPathFallbacks;
+    private int emptyPathForceRepathCooldown;
+    private int emptyPathRecoveryGraceTicks;
+    private long lastPathRequestTick = -1L;
+    private long lastPathAvailableTick = -1L;
+    private String lastEmptyPathFallback = "none";
+    private String lastActionFailure = "none";
 
     public FightBotController(ClipBotTrait bot) {
         this.bot = bot;
         this.rotationController = new RotationController(bot);
         this.attackController = new AttackController(bot);
         this.knockbackController = new KnockbackController(bot);
+        this.movementController = new MovementController(bot);
+        this.blockCollisionResolver = new BlockCollisionResolver();
+        this.stuckDetector = new StuckDetector();
+        this.routePlanner = new RoutePlanner();
     }
 
     public void tick(long tick) {
         if (!bot.isRunning() || bot.getNPC() == null || !bot.getNPC().isSpawned()) {
             return;
         }
+        currentTick = tick;
+        if (routePlanCooldown > 0) {
+            routePlanCooldown--;
+        }
+        Entity observedEntity = bot.getNPC().getEntity();
+        observeMovementState(tick, observedEntity);
+        observeGroundSafetyState(tick, observedEntity);
         if (bot.getState() == BotState.KNOCKBACK) {
+            jumpLanding = null;
+            clearRoute("knockback");
             cancelTap();
+            cancelTower();
+            cancelBridge();
             if (knockbackController.tickPause()) {
                 bot.setState(BotState.CHASE);
             } else {
@@ -70,6 +159,51 @@ public final class FightBotController {
         if (buildCombatLockTicks > 0) {
             buildCombatLockTicks--;
         }
+        if (supportPlaceTicks > 0) {
+            supportPlaceTicks--;
+            if (supportPlaceTicks <= 0) {
+                restorePreparedBuildItem();
+            }
+        }
+        if (supportPlaceDelayTicks > 0) {
+            supportPlaceDelayTicks--;
+        }
+        if (breakCooldownTicks > 0) {
+            breakCooldownTicks--;
+        }
+        if (jumpCooldown > 0) {
+            jumpCooldown--;
+        }
+        if (movementLockTicks > 0) {
+            movementLockTicks--;
+            if (movementLockTicks <= 0) {
+                lockedMovementDirection = null;
+            }
+        }
+        if (edgeDetourTicks > 0) {
+            edgeDetourTicks--;
+            if (edgeDetourTicks <= 0) {
+                edgeDetourDirection = null;
+            }
+        }
+        if (controlledLandingTicks > 0) {
+            controlledLandingTicks--;
+            if (controlledLandingTicks <= 0) {
+                clearControlledLanding();
+            }
+        }
+        if (emptyPathForceRepathCooldown > 0) {
+            emptyPathForceRepathCooldown--;
+        }
+        if (emptyPathRecoveryGraceTicks > 0) {
+            emptyPathRecoveryGraceTicks--;
+        }
+        if (localStepTicks > 0) {
+            localStepTicks--;
+            if (localStepTicks <= 0) {
+                clearLocalStep("timeout");
+            }
+        }
         if (bot.isInitialSpawnExitActive()) {
             Entity entity = bot.getNPC().getEntity();
             if (entity != null) {
@@ -79,35 +213,111 @@ public final class FightBotController {
             return;
         }
 
-        Player target = refreshTarget();
-        if (target == null && !bot.isTargetLocked()) {
-            target = findNearestTarget();
+        if (jumpLanding != null && observedEntity instanceof Player) {
+            Player jumper = (Player) observedEntity;
+            if (jumper.getWorld().equals(jumpLanding.getWorld()) && !jumper.isOnGround()
+                    && tick - takeoffTick <= 18 && routePlanner.canStand(jumpLanding)) {
+                steerTo(jumper, jumpLanding, 0.30D, false);
+                return;
+            }
+            jumpLanding = null;
         }
+        Player target = refreshTarget();
+
         if (target != null && !target.getUniqueId().equals(bot.getTargetUuid())) {
             bot.setTarget(target);
         }
         if (target == null) {
+            if (!bot.isTargetLocked() && bot.getTargetUuid() != null) bot.setTarget(null);
+            if (routeProgressTargetId != null) {
+                clearRoute("no-target");
+                resetRouteProgress();
+                routePlanCooldown = 0;
+            }
             Entity entity = bot.getNPC().getEntity();
+            if (entity instanceof Player && blockCollisionResolver.tick((Player) entity, null, stuckTicks)) {
+                stopNavigation();
+                cancelTap();
+                return;
+            }
             if (moveFromSpawn(entity, null)) {
+                return;
+            }
+            if (!bot.isTargetLocked() && entity instanceof Player && patrol((Player) entity)) {
+                cancelTap();
                 return;
             }
             stopNavigation();
             cancelTap();
+            cancelTower();
+            cancelBridge();
+            cancelBreaking();
             bot.setState(BotState.IDLE);
             return;
         }
 
-        rotationController.lookAt(target);
+        patrolGoal = null;
+        Entity controlled = bot.getNPC().getEntity();
+        if (!isConstructionEnabled() && (hasConstructionAction() || bot.getState() == BotState.STUCK_ANALYSIS)) {
+            resumeNormalMovement(target, tick, "construction-disabled");
+            return;
+        }
+        if (controlled instanceof Player && isGrounded((Player) controlled)) {
+            movementController.resumePathAfterLanding();
+        }
+        updateStuckCounter(controlled, target, Math.min(bot.getSettings().getPreferredDistance(), 1.65D));
+        if (recoverStalledMovement(tick, target)) {
+            return;
+        }
+        if (controlled instanceof Player
+                && blockCollisionResolver.tick((Player) controlled, target, stuckTicks)) {
+            stopNavigation();
+            cancelTap();
+            lastActionFailure = "inside-block";
+            return;
+        }
+        if (controlled instanceof Player && !isGrounded((Player) controlled)) {
+            Player airbornePlayer = (Player) controlled;
+            if (applyAirborneEdgeSafety(airbornePlayer)) {
+                cancelTap();
+                setSprinting(airbornePlayer, true);
+                bot.setState(BotState.SPRINTING);
+                debugMovement(airbornePlayer, target);
+                return;
+            }
+            // Preserve the server's vertical velocity while airborne. Any
+            // horizontal safety correction above deliberately leaves Y intact.
+            if (movementController.isUsingPathfinder() && movementController.hasNavigatorStrategy()) {
+                if (bot.getNPC().getNavigator().getLocalParameters().useNewPathfinder()) {
+                    movementController.pausePathForAirborne();
+                    movementDecision = "airborne-route-paused";
+                } else {
+                    // The native 1.8 navigator owns only horizontal pathing and
+                    // normal jump controls. Keep it alive through the jump.
+                    movementDecision = "airborne-native-route";
+                }
+            } else {
+                if (movementController.isNavigatorActive() || movementController.isUsingPathfinder()) {
+                    stopNavigation();
+                }
+                movementDecision = "airborne";
+            }
+            cancelTap();
+            setSprinting(airbornePlayer, true);
+            bot.setState(BotState.SPRINTING);
+            debugMovement(airbornePlayer, target);
+            return;
+        }
         boolean tapMovementActive = tickTapMovement(target);
         if (!tapMovementActive) {
             move(target);
+            if (isEnvironmentAction()) {
+                return;
+            }
         }
+        updateAim(controlled, target);
         if (shouldDelayForHitSelect(target)) {
             return;
-        }
-        Entity attackEntity = bot.getNPC().getEntity();
-        if (attackEntity instanceof Player) {
-            selectWeaponSlot((Player) attackEntity);
         }
         boolean successfulHit = attackController.tryAttack(target, tick);
         if (successfulHit) {
@@ -115,10 +325,16 @@ public final class FightBotController {
             maybeStartTap(target);
         }
         debugTap(successfulHit, bot.getState() == BotState.W_TAP_RELEASE);
+        if (controlled instanceof Player) {
+            debugMovement((Player) controlled, target);
+        }
     }
 
     public void enterKnockback(Entity damager) {
         cancelTap();
+        cancelTower();
+        cancelBridge();
+        cancelBreaking();
         lockBuildingAfterCombat();
         if (!bot.isTargetLocked() && damager instanceof Player && isValidTarget((Player) damager)) {
             bot.setTarget((Player) damager);
@@ -128,6 +344,13 @@ public final class FightBotController {
 
     public void stop() {
         stopNavigation();
+        jumpLanding = null;
+        patrolGoal = null;
+        clearRoute("stopped");
+        resetRouteProgress();
+        cancelTower();
+        cancelBridge();
+        cancelBreaking();
     }
 
     private Player getTarget() {
@@ -135,6 +358,10 @@ public final class FightBotController {
             return null;
         }
         Player target = bot.getNPC().getEntity().getServer().getPlayer(bot.getTargetUuid());
+        if (target == null && bot.isAttackOtherBots()) {
+            NPC npc = CitizensAPI.getNPCRegistry().getByUniqueId(bot.getTargetUuid());
+            if (npc != null && npc.isSpawned() && npc.getEntity() instanceof Player) target = (Player) npc.getEntity();
+        }
         if (!isValidTarget(target, getTargetSearchRange(bot.getNPC().getEntity()), bot.isTargetLocked())) {
             return null;
         }
@@ -184,7 +411,16 @@ public final class FightBotController {
         double bestPlatformDistance = bestDistance;
         Player best = null;
         Player bestPlatform = null;
-        for (Player player : entity.getWorld().getPlayers()) {
+        // Citizens can hide its NPCs from the Bukkit player list.
+        List<Player> candidates = new ArrayList<Player>(entity.getWorld().getPlayers());
+        if (plugin != null && bot.isAttackOtherBots()) {
+            for (ClipBotTrait other : plugin.getBotManager().snapshot()) {
+                NPC npc = other.getNPC();
+                if (other != bot && npc != null && npc.isSpawned() && npc.getEntity() instanceof Player
+                        && !candidates.contains(npc.getEntity())) candidates.add((Player) npc.getEntity());
+            }
+        }
+        for (Player player : candidates) {
             if (!isValidTarget(player, maxDistance)) {
                 continue;
             }
@@ -230,7 +466,10 @@ public final class FightBotController {
                 return false;
             }
             ClipBotTrait targetBot = targetNpc.getTrait(ClipBotTrait.class);
-            if (targetBot == null || targetBot.getMode() != BotMode.FIGHT || !targetBot.isRunning()) {
+            if (targetBot == null || !targetBot.isRunning()) {
+                return false;
+            }
+            if (bot.isSameArmorTeam(targetBot)) {
                 return false;
             }
         }
@@ -284,55 +523,221 @@ public final class FightBotController {
 
         double tooCloseDistance = Math.min(bot.getSettings().getTooCloseDistance(), 0.85D);
         double preferredDistance = Math.min(bot.getSettings().getPreferredDistance(), 1.65D);
-        configureNavigator(navigator, preferredDistance);
+        updateRouteProgress(entity, target, currentTick);
         boolean blockedLineOfSight = entity instanceof Player && !hasClearPathSight((Player) entity, target);
-        updateStuckCounter(entity, target, preferredDistance);
-
-        if (entity instanceof Player && !isGrounded((Player) entity)) {
-            navigator.cancelNavigation();
-            applyAirControl((Player) entity, target);
-            tryPlaceSupportBlock((Player) entity, target, blockedLineOfSight);
-            setSprinting((Player) entity, true);
-            bot.setState(BotState.SPRINTING);
-            return;
-        }
-
+        boolean unsafeForwardPath = entity instanceof Player && requiresSafeRoute((Player) entity, target);
+        if (distance <= preferredDistance) clearRoute("combat");
         if (distance <= tooCloseDistance) {
             navigator.cancelNavigation();
             Vector away = entity.getLocation().toVector().subtract(target.getLocation().toVector());
             away.setY(0.0);
-            if (away.lengthSquared() > 0.0001) {
+            Location retreat = away.lengthSquared() < 0.0001D ? null : entity.getLocation().clone()
+                    .add(away.clone().normalize().multiply(0.55D));
+            if (away.lengthSquared() > 0.0001 && (retreat == null || isSafeGround(retreat))) {
                 Vector velocity = entity.getVelocity();
                 Vector horizontal = away.normalize().multiply(0.08D);
                 horizontal.setY(velocity.getY());
                 entity.setVelocity(horizontal);
             }
+            movementDecision = "retreat";
             bot.setState(BotState.CHASE);
         } else if (distance > preferredDistance) {
-            if (shouldUsePathfinder(entity, target, blockedLineOfSight)) {
-                if (pathRetargetCooldown-- <= 0 || !navigator.isNavigating()) {
-                    navigator.setPaused(false);
-                    navigator.setTarget(target, false);
-                    pathRetargetCooldown = AllianceBotsPlugin.getInstance().getConfig()
-                            .getInt("fight.navigation.path-retarget-ticks", 6);
-                }
-            } else if (retargetCooldown-- <= 0 || !navigator.isNavigating()) {
-                navigator.setPaused(false);
-                navigator.setStraightLineTarget(target, false);
-                retargetCooldown = 8;
-                pathRetargetCooldown = 0;
+            if (entity instanceof Player && (!routeWaypoints.isEmpty()
+                    || shouldUseRoutePlanner((Player) entity, target, preferredDistance, blockedLineOfSight, unsafeForwardPath))
+                    && followPlannedRoute((Player) entity, target.getLocation())) {
+                movementDecision = "ffa-route";
+                return;
             }
+            if (entity instanceof Player && continueLocalStep((Player) entity)) {
+                bot.setState(BotState.SPRINTING);
+                return;
+            }
+            if (entity instanceof Player && continueEdgeDetour((Player) entity)) {
+                bot.setState(BotState.SPRINTING);
+                return;
+            }
+            if (entity instanceof Player && !blockedLineOfSight && !unsafeForwardPath
+                    && AllianceBotsPlugin.getInstance().getConfig().getBoolean("fight.ai.route-planner.enabled")
+                    && Math.abs(target.getLocation().getY() - entity.getLocation().getY()) < 0.6) {
+                Player runner = (Player) entity;
+                Vector dir = horizontalDirection(runner.getLocation(), target.getLocation());
+                if (dir != null && routePlanner.canStand(runner.getLocation().add(dir.multiply(0.85)))) {
+                    stopNavigation();
+                    setSprinting(runner, true);
+                    steerTo(runner, target.getLocation(), Math.min(0.26, distance - preferredDistance), false);
+                    movementDecision = "ffa-direct";
+                    bot.setState(BotState.SPRINTING);
+                    return;
+                }
+            }
+            boolean usePathfinder = shouldUsePathfinder(entity, target, blockedLineOfSight);
+            if (usePathfinder) {
+                configureNavigator(navigator, getPathNodeDistanceMargin());
+                edgeDetourTicks = 0;
+                edgeDetourDirection = null;
+                if (!movementController.isUsingPathfinder()) {
+                    lastPathRequestTick = currentTick;
+                }
+                movementController.chase(target, true);
+                boolean pathAvailable = hasNavigatorPathNodes();
+                if (pathAvailable) {
+                    lastPathAvailableTick = currentTick;
+                    if (stuckDetector.getNoProgressTicks() == 0
+                            || stuckDetector.getLastTargetProgress() >= 0.05D) {
+                        consecutiveEmptyPathFallbacks = 0;
+                    }
+                    emptyPathRecoveryGraceTicks = 0;
+                }
+                pathStepSafety = pathAvailable ? "unchecked" : "empty";
+                emptyNavigatorPathTicks = pathAvailable ? 0 : emptyNavigatorPathTicks + 1;
+                int graceTicks = Math.max(1, AllianceBotsPlugin.getInstance().getConfig()
+                        .getInt("fight.navigation.navigator.empty-path-grace-ticks", 6));
+                boolean unstableSupport = entity instanceof Player && !hasStableSupport((Player) entity);
+                int recoveryGrace = Math.max(graceTicks, AllianceBotsPlugin.getInstance().getConfig()
+                        .getInt("fight.navigation.navigator.empty-path-recovery-grace-ticks", 20));
+                int allowedEmptyTicks = unstableSupport ? 1
+                        : emptyPathRecoveryGraceTicks > 0 ? recoveryGrace : graceTicks;
+                if (!pathAvailable && (unsafeForwardPath || unstableSupport)) {
+                    // Native Citizens may publish its first path a few ticks
+                    // after setTarget. Keep that strategy alive, but remove
+                    // old edge-directed momentum while it is still empty.
+                    dampUnsafeHorizontalVelocity(entity);
+                }
+                if (!pathAvailable && emptyNavigatorPathTicks >= allowedEmptyTicks) {
+                    int localStepAfterFallbacks = Math.max(1, AllianceBotsPlugin.getInstance().getConfig()
+                            .getInt("fight.navigation.navigator.empty-path-local-step-after-fallbacks", 2));
+                    if (!unstableSupport && consecutiveEmptyPathFallbacks >= localStepAfterFallbacks
+                            && startLocalStep((Player) entity, target, "empty-path")) {
+                        consecutiveEmptyPathFallbacks++;
+                        emptyPathFallbackCount++;
+                        emptyNavigatorPathTicks = 0;
+                        movementDecision = "empty-path-local-step";
+                        lastEmptyPathFallback = movementDecision;
+                        pathStepSafety = "local-step";
+                        bot.setState(BotState.SPRINTING);
+                        return;
+                    }
+                    int forceAfterFallbacks = Math.max(1, AllianceBotsPlugin.getInstance().getConfig()
+                            .getInt("fight.navigation.navigator.empty-path-force-repath-after-fallbacks", 1));
+                    if (!unstableSupport && consecutiveEmptyPathFallbacks >= forceAfterFallbacks
+                            && emptyPathForceRepathCooldown <= 0) {
+                        movementController.forceRepath(target, true, "empty-path-recovery");
+                        lastPathRequestTick = currentTick;
+                        emptyPathRecoveryGraceTicks = recoveryGrace;
+                        emptyPathForceRepathCooldown = Math.max(recoveryGrace,
+                                AllianceBotsPlugin.getInstance().getConfig().getInt(
+                                        "fight.navigation.navigator.empty-path-force-repath-cooldown-ticks", 40));
+                        consecutiveEmptyPathFallbacks++;
+                        emptyPathFallbackCount++;
+                        emptyNavigatorPathTicks = 0;
+                        movementDecision = "empty-path-force-repath";
+                        lastEmptyPathFallback = movementDecision;
+                        pathStepSafety = "empty-repath";
+                        bot.setState(BotState.SPRINTING);
+                        return;
+                    }
+                    if (tryEdgeDetour((Player) entity, target)) {
+                        movementDecision = unstableSupport || unsafeForwardPath
+                                ? "empty-path-edge-detour" : "empty-path-search-detour";
+                        lastEmptyPathFallback = movementDecision;
+                        bot.setState(BotState.SPRINTING);
+                    } else {
+                        movementController.stopNavigator();
+                        movementDecision = "empty-path-safe-hold";
+                        lastEmptyPathFallback = movementDecision;
+                        bot.setState(BotState.CHASE);
+                    }
+                    consecutiveEmptyPathFallbacks++;
+                    emptyPathFallbackCount++;
+                    emptyNavigatorPathTicks = 0;
+                    return;
+                }
+                Player pathPlayer = (Player) entity;
+                if (pathAvailable && tryPathObstacleJump(pathPlayer)) {
+                    pathStepSafety = "obstacle-jump";
+                    bot.setState(BotState.SPRINTING);
+                    return;
+                }
+                Vector pathDirection = pathAvailable ? getNavigatorPathDirection(pathPlayer) : null;
+                boolean stepablePath = pathAvailable && pathDirection != null
+                        && hasStepableTerrainAlongPath(pathPlayer, pathDirection);
+                if (pathAvailable && pathDirection != null
+                        && !hasSafePathStep(pathPlayer, pathDirection, stepablePath)) {
+                    pathStepSafety = "unsafe:" + describeVector(pathDirection);
+                    dampUnsafeHorizontalVelocity(entity);
+                    if (tryEdgeDetour(pathPlayer, target)) {
+                        movementDecision = "path-turn-edge-detour";
+                        bot.setState(BotState.SPRINTING);
+                    } else {
+                        movementController.stopNavigator();
+                        movementDecision = "path-turn-safe-hold";
+                        bot.setState(BotState.CHASE);
+                    }
+                    return;
+                }
+                if (!pathAvailable) {
+                    movementDecision = "pathfinder-empty-wait";
+                } else {
+                    pathStepSafety = pathDirection == null ? "no-forward-node"
+                            : stepablePath ? "safe-stepable" : "safe";
+                    if (stepablePath) {
+                        clearControlledLanding();
+                    } else {
+                        prepareControlledPathLanding(pathPlayer, pathDirection);
+                    }
+                    lastEdgeDetourDirection = null;
+                    movementDecision = stuckDetector.getNoProgressTicks() > 0
+                            ? "pathfinder-no-progress" : "pathfinder";
+                }
+                bot.setState(BotState.SPRINTING);
+                return;
+            }
+            if (unsafeForwardPath) {
+                int pathfinderAfterStuckTicks = Math.max(1, AllianceBotsPlugin.getInstance().getConfig()
+                        .getInt("fight.navigation.pathfinder-after-stuck-ticks", 10));
+                boolean localDetourTimedOut = Math.max(stuckTicks, stuckDetector.getNoProgressTicks())
+                        >= pathfinderAfterStuckTicks;
+                if (!localDetourTimedOut && tryEdgeDetour((Player) entity, target)) {
+                    movementDecision = "edge-detour";
+                    bot.setState(BotState.SPRINTING);
+                    return;
+                }
+                // A local sidestep is not enough for this terrain. Hand the
+                // chase to Citizens' pathfinder instead of deadlocking at the
+                // edge; its stuck teleport remains disabled for player bots.
+                edgeDetourTicks = 0;
+                edgeDetourDirection = null;
+                configureNavigator(navigator, getPathNodeDistanceMargin());
+                movementController.chase(target, true);
+                movementDecision = localDetourTimedOut ? "edge-pathfinder-stuck" : "edge-pathfinder";
+                bot.setState(BotState.SPRINTING);
+                return;
+            }
+            // Do not use the straight-line navigator when its next step has
+            // no safe landing. Citizens' regular pathfinder can choose an
+            // existing bridge or detour without taking over close combat.
+            configureNavigator(navigator, preferredDistance);
+            emptyNavigatorPathTicks = 0;
+            pathStepSafety = "not-pathfinder";
+            lastEdgeDetourDirection = null;
+            clearControlledLanding();
+            movementController.chase(target, false);
+            movementDecision = "direct-chase";
             bot.setState(BotState.SPRINTING);
         } else {
+            emptyNavigatorPathTicks = 0;
+            pathStepSafety = "hold-distance";
+            clearControlledLanding();
             navigator.cancelNavigation();
+            movementDecision = "hold-distance";
         }
-
-        if (!blockedLineOfSight) {
+        // applyStrafe uses manual velocity and therefore owns movement for a
+        // tick. Never let it cancel the navigator while the bot still needs
+        // to close a meaningful gap to its target.
+        boolean closeCombatRange = distance > tooCloseDistance
+                && distance <= preferredDistance + 0.35D;
+        if (!blockedLineOfSight && closeCombatRange) {
             applyStrafe(target);
-        }
-        if (entity instanceof Player && tryPlaceSupportBlock((Player) entity, target,
-                blockedLineOfSight || hasOneBlockObstacle(entity, target) || stuckTicks >= getBuildStuckTicks())) {
-            return;
         }
         maybeJump(entity, target, distance);
         if (entity instanceof Player) {
@@ -350,19 +755,13 @@ public final class FightBotController {
         Player player = (Player) entity;
         if (!isGrounded(player)) {
             navigator.cancelNavigation();
-            applyAirControl(player, target);
             setSprinting(player, true);
             bot.setState(BotState.SPRINTING);
             return true;
         }
         if (target != null && !shouldIgnoreSpawnBotTarget(entity, target, plugin) && shouldUseSpawnPathfinder(entity, target)) {
-            configureNavigator(navigator, Math.min(bot.getSettings().getPreferredDistance(), 1.65D));
-            if (pathRetargetCooldown-- <= 0 || !navigator.isNavigating()) {
-                navigator.cancelNavigation();
-                navigator.setPaused(false);
-                navigator.setTarget(target, false);
-                pathRetargetCooldown = plugin.getConfig().getInt("fight.navigation.path-retarget-ticks", 6);
-            }
+            configureNavigator(navigator, getPathNodeDistanceMargin());
+            movementController.chase(target, true);
             setSprinting((Player) entity, true);
             bot.setState(BotState.SPRINTING);
             return true;
@@ -433,93 +832,112 @@ public final class FightBotController {
         return new Vector(Math.cos(angle) * strength, 0.0D, Math.sin(angle) * strength);
     }
 
-    private void applyAirControl(Player player, Player target) {
-        if (player == null) {
-            return;
-        }
-        Vector direction;
-        if (target != null && player.getWorld().equals(target.getWorld())) {
-            direction = target.getLocation().toVector().subtract(player.getLocation().toVector());
-        } else {
-            direction = getSpawnForwardDirection(player);
-        }
-        direction.setY(0.0D);
-        if (direction.lengthSquared() < 0.0001D) {
-            return;
-        }
-        AllianceBotsPlugin plugin = AllianceBotsPlugin.getInstance();
-        double speed = plugin.getConfig().getDouble("fight.navigation.air-control-speed", 0.045D);
-        double max = plugin.getConfig().getDouble("fight.navigation.air-control-max-horizontal-speed", 0.34D);
-        Vector velocity = player.getVelocity();
-        double y = velocity.getY();
-        Vector horizontal = new Vector(velocity.getX(), 0.0D, velocity.getZ())
-                .multiply(0.96D)
-                .add(direction.normalize().multiply(speed));
-        if (horizontal.lengthSquared() > max * max) {
-            horizontal.normalize().multiply(max);
-        }
-        horizontal.setY(y);
-        player.setVelocity(horizontal);
-    }
-
     private void updateStuckCounter(Entity entity, Player target, double preferredDistance) {
         if (entity == null || target == null) {
             stuckTicks = 0;
-            lastMoveLocation = entity == null ? null : entity.getLocation();
+            stuckDetector.reset(entity == null ? null : entity.getLocation());
             return;
         }
-        Location current = entity.getLocation();
-        if (lastMoveLocation == null || lastMoveLocation.getWorld() == null
-                || !lastMoveLocation.getWorld().equals(current.getWorld())) {
-            lastMoveLocation = current.clone();
-            stuckTicks = 0;
-            return;
-        }
-        boolean farEnough = current.distanceSquared(target.getLocation()) > preferredDistance * preferredDistance;
-        boolean grounded = !(entity instanceof Player) || isGrounded((Player) entity);
-        double moved = current.distanceSquared(lastMoveLocation);
-        if (farEnough && grounded && moved < 0.0036D) {
-            stuckTicks++;
+        boolean tryingToMove = entity.getLocation().distanceSquared(target.getLocation())
+                > preferredDistance * preferredDistance;
+        boolean movementLocked = movementLockTicks > 0 || tapReleaseTicks > 0 || towerActive
+                || bot.getState() == BotState.KNOCKBACK;
+        if (entity instanceof Player) {
+            // Keep route progress semantics while Citizens is paused for a
+            // normal jump or briefly rebuilding its strategy.
+            boolean routeNavigation = movementController.isUsingPathfinder();
+            stuckTicks = stuckDetector.tick((Player) entity, target, tryingToMove, movementLocked,
+                    routeNavigation, routeNavigation ? getCurrentNavigationDestination() : null);
         } else {
             stuckTicks = 0;
         }
-        lastMoveLocation = current.clone();
+    }
+
+    private Location getCurrentNavigationDestination() {
+        if (bot.getNPC() == null || !bot.getNPC().isSpawned()) {
+            return null;
+        }
+        PathStrategy strategy = bot.getNPC().getNavigator().getPathStrategy();
+        if (strategy == null) {
+            return null;
+        }
+        try {
+            return strategy.getCurrentDestination();
+        } catch (RuntimeException ignored) {
+            return null;
+        }
     }
 
     @SuppressWarnings("deprecation")
-    private boolean tryPlaceSupportBlock(Player player, Player target, boolean movementBlocked) {
+    private boolean tryPlaceSupportBlock(Player player, Player target) {
         AllianceBotsPlugin plugin = AllianceBotsPlugin.getInstance();
-        if (player == null || target == null || plugin == null
-                || !plugin.getConfig().getBoolean("fight.building.enabled", true)) {
+        if (player == null || target == null || plugin == null || !isConstructionEnabled()) {
             return false;
         }
         if (buildCooldownTicks > 0 || buildCombatLockTicks > 0 || bot.getState() == BotState.KNOCKBACK
                 || plugin.getBuildFfaIntegration().isPlayerInSpawn(player)) {
             return false;
         }
+        boolean towerCandidate = shouldTowerToward(player, target, plugin);
         double enemyNearbyRange = plugin.getConfig().getDouble("fight.building.enemy-nearby-range", 5.0D);
         if (player.getWorld().equals(target.getWorld())
-                && player.getLocation().distanceSquared(target.getLocation()) <= enemyNearbyRange * enemyNearbyRange) {
+                && player.getLocation().distanceSquared(target.getLocation()) <= enemyNearbyRange * enemyNearbyRange
+                && !towerCandidate) {
             return false;
         }
-        double yDelta = target.getLocation().getY() - player.getLocation().getY();
-        boolean targetAbove = yDelta >= plugin.getConfig().getDouble("fight.building.target-y-threshold", 1.15D);
         boolean stuck = stuckTicks >= getBuildStuckTicks();
-        if (!targetAbove && !movementBlocked && !stuck) {
+        boolean pendingSupportPlace = supportPlaceTicks > 0;
+        if (!stuck && !pendingSupportPlace && !(towerActive && towerCandidate)) {
             return false;
         }
 
         if (isGrounded(player)) {
+            if (towerActive && !canContinueTower(player, target, plugin)) {
+                bot.setState(BotState.TOWER_FINISH);
+                cancelTower();
+                return false;
+            }
+            if (!stuck && !towerActive) {
+                supportPlaceTicks = 0;
+                supportPlaceDelayTicks = 0;
+                return false;
+            }
+            if (towerCandidate && !towerActive) {
+                startTower(player);
+            }
+            if (!hasBuildBlockAvailable(player, plugin)) {
+                cancelTower();
+                return false;
+            }
+            if (!hasTowerHeadroom(player)) {
+                cancelTower();
+                return false;
+            }
+            if (!prepareBuildItem(player, plugin)) {
+                cancelTower();
+                return false;
+            }
+            if (buildSelectionTicks > 0) {
+                buildSelectionTicks--;
+                bot.setState(towerActive ? BotState.TOWER_PREPARE : BotState.PLACE_SINGLE_BLOCK);
+                return true;
+            }
             Vector velocity = player.getVelocity();
             if (velocity.getY() < 0.32D) {
                 velocity.setY(plugin.getConfig().getDouble("fight.building.jump-velocity", 0.42D));
                 player.setVelocity(velocity);
-                buildCooldownTicks = Math.max(1, plugin.getConfig()
+                supportPlaceTicks = Math.max(2, plugin.getConfig()
+                        .getInt("fight.building.place-window-ticks", 8));
+                supportPlaceDelayTicks = Math.max(0, plugin.getConfig()
                         .getInt("fight.building.jump-place-delay-ticks", 2));
+                bot.setState(towerActive ? BotState.TOWER_JUMP : BotState.PLACE_SINGLE_BLOCK);
             }
             return true;
         }
 
+        if (supportPlaceTicks <= 0 || supportPlaceDelayTicks > 0) {
+            return supportPlaceTicks > 0;
+        }
         if (player.getVelocity().getY() < plugin.getConfig().getDouble("fight.building.minimum-place-y-velocity", -0.12D)) {
             return false;
         }
@@ -529,37 +947,52 @@ public final class FightBotController {
         }
 
         Material configuredMaterial = getConfiguredBuildMaterial();
-        int slot = findBuildBlockSlot(player, configuredMaterial);
+        int slot = buildSelectedSlot;
         boolean requireInventory = plugin.getConfig().getBoolean("fight.building.require-inventory-block", true);
         if (requireInventory && slot < 0) {
             return false;
         }
 
-        int previousSlot = player.getInventory().getHeldItemSlot();
+        int previousSlot = buildPreviousSlot >= 0 ? buildPreviousSlot : player.getInventory().getHeldItemSlot();
         ItemStack stack = slot >= 0 ? player.getInventory().getItem(slot) : new ItemStack(configuredMaterial, 1);
         if (stack == null || stack.getType() == Material.AIR || !stack.getType().isBlock()) {
             return false;
         }
         if (slot >= 0) {
             player.getInventory().setHeldItemSlot(slot);
-            plugin.getBuildFfaIntegration().syncHeldItem(player);
+            bot.syncBotInventory(player);
+            bot.syncHeldItem();
         }
-        bot.setState(BotState.PLACE_SINGLE_BLOCK);
+        bot.setState(towerActive ? BotState.TOWER_PLACE : BotState.PLACE_SINGLE_BLOCK);
         rotationController.lookAtDirection(block.getLocation().toVector()
                 .add(new Vector(0.5D, 0.5D, 0.5D))
                 .subtract(player.getEyeLocation().toVector()), false);
         PlayerAnimation.ARM_SWING.play(player);
-        byte data = stack.getData() == null ? 0 : stack.getData().getData();
-        block.setTypeIdAndData(stack.getType().getId(), data, true);
-        boolean registered = plugin.getBuildFfaIntegration().registerPlacedBlock(block, stack.getType(), player);
+        boolean registered = plugin.getBuildFfaIntegration().placeBotBlock(player, block, stack);
         if (!registered && plugin.getConfig().getBoolean("fight.building.require-ffa-registration", true)) {
-            block.setType(Material.AIR);
             restoreCombatSlot(player, previousSlot);
+            clearBuildSelection();
+            supportPlaceTicks = 0;
+            supportPlaceDelayTicks = 0;
             return false;
         }
         consumeBuildBlock(player, slot);
         restoreCombatSlot(player, previousSlot);
-        buildCooldownTicks = Math.max(1, plugin.getConfig().getInt("fight.building.cooldown-ticks", 8));
+        clearBuildSelection();
+        supportPlaceTicks = 0;
+        supportPlaceDelayTicks = 0;
+        if (towerActive) {
+            towerBlocksPlaced++;
+            bot.setState(BotState.TOWER_LAND);
+            if (!canContinueTower(player, target, plugin)) {
+                bot.setState(BotState.TOWER_FINISH);
+                cancelTower();
+            }
+            buildCooldownTicks = Math.max(1, plugin.getConfig()
+                    .getInt("fight.building.tower.land-delay-ticks", 5));
+        } else {
+            buildCooldownTicks = Math.max(1, plugin.getConfig().getInt("fight.building.cooldown-ticks", 8));
+        }
         stuckTicks = 0;
         if (bot.isDebug()) {
             AllianceBotsPlugin.getInstance().getLogger().info("debug " + bot.getNPC().getName()
@@ -577,8 +1010,408 @@ public final class FightBotController {
     }
 
     private int getBuildStuckTicks() {
-        return Math.max(2, AllianceBotsPlugin.getInstance().getConfig()
-                .getInt("fight.building.stuck-ticks", 8));
+        return Math.max(20, AllianceBotsPlugin.getInstance().getConfig()
+                .getInt("fight.building.route-search-timeout-ticks", 1200));
+    }
+
+    private boolean isConstructionEnabled() {
+        AllianceBotsPlugin plugin = AllianceBotsPlugin.getInstance();
+        return plugin != null
+                && plugin.getConfig().getBoolean("fight.ai.enable-construction-actions", false)
+                && plugin.getConfig().getBoolean("fight.building.enabled", false);
+    }
+
+    private boolean hasConstructionAction() {
+        BotState state = bot.getState();
+        return isConstructionState(state) || towerActive || bridgeActive || breakTarget != null
+                || supportPlaceTicks > 0 || supportPlaceDelayTicks > 0 || buildSelectedSlot >= 0
+                || buildPreviousSlot >= 0 || breakTicks > 0 || breakPreviousSlot >= 0;
+    }
+
+    private boolean isConstructionState(BotState state) {
+        return state == BotState.PLACE_SINGLE_BLOCK || state == BotState.TOWER_PREPARE
+                || state == BotState.TOWER_JUMP || state == BotState.TOWER_PLACE
+                || state == BotState.TOWER_LAND || state == BotState.TOWER_FINISH
+                || state == BotState.BREAK_BLOCK;
+    }
+
+    private void observeMovementState(long tick, Entity entity) {
+        BotState current = bot.getState();
+        lastObservedTick = tick;
+        if (current != observedState) {
+            observedState = current;
+            stateEnteredTick = tick;
+        }
+        if (!(entity instanceof Player)) {
+            return;
+        }
+        Location location = entity.getLocation();
+        if (lastMovementLocation == null || lastMovementLocation.getWorld() == null
+                || !lastMovementLocation.getWorld().equals(location.getWorld())) {
+            lastMovementLocation = location.clone();
+            lastHorizontalMovementTick = tick;
+            return;
+        }
+        double x = location.getX() - lastMovementLocation.getX();
+        double z = location.getZ() - lastMovementLocation.getZ();
+        if (x * x + z * z >= 0.01D) {
+            lastMovementLocation = location.clone();
+            lastHorizontalMovementTick = tick;
+            lastActionFailure = "none";
+        }
+    }
+
+    private void observeGroundSafetyState(long tick, Entity entity) {
+        if (!(entity instanceof Player)) {
+            return;
+        }
+        Player player = (Player) entity;
+        boolean stable = isGrounded(player) && hasStableSupport(player);
+        if (stable) {
+            lastStableGroundLocation = player.getLocation().clone();
+            lastStableGroundTick = tick;
+            previouslyStableSupport = true;
+            if (controlledLandingLocation != null
+                    && controlledLandingLocation.getWorld().equals(player.getWorld())
+                    && horizontalDistance(controlledLandingLocation, player.getLocation()) <= 0.65D
+                    && Math.abs(controlledLandingLocation.getY() - player.getLocation().getY()) <= 0.75D) {
+                clearControlledLanding();
+            }
+            return;
+        }
+        if (previouslyStableSupport) {
+            fallOriginLocation = lastStableGroundLocation == null
+                    ? player.getLocation().clone() : lastStableGroundLocation.clone();
+            fallOriginDecision = movementDecision;
+            fallOriginPathSafety = pathStepSafety;
+            previouslyStableSupport = false;
+        }
+    }
+
+    private boolean recoverStalledMovement(long tick, Player target) {
+        Entity entity = bot.getNPC() == null ? null : bot.getNPC().getEntity();
+        if (!(entity instanceof Player) || target == null || bot.getState() == BotState.KNOCKBACK
+                || !isGrounded((Player) entity)) {
+            return false;
+        }
+        int timeout = Math.max(20, AllianceBotsPlugin.getInstance().getConfig()
+                .getInt("fight.ai.action-timeout-ticks", 40));
+        boolean temporaryActionTimedOut = (isConstructionState(bot.getState())
+                || bot.getState() == BotState.STUCK_ANALYSIS)
+                && stateEnteredTick >= 0L && tick - stateEnteredTick >= timeout;
+        double preferred = Math.max(1.0D, bot.getSettings().getPreferredDistance());
+        boolean needsMovement = entity.getWorld().equals(target.getWorld())
+                && entity.getLocation().distanceSquared(target.getLocation()) > preferred * preferred;
+        boolean noHorizontalProgress = needsMovement && lastHorizontalMovementTick >= 0L
+                && tick - lastHorizontalMovementTick >= timeout;
+        int targetProgressTimeout = Math.max(20, AllianceBotsPlugin.getInstance().getConfig()
+                .getInt("fight.navigation.stuck-detector.no-target-progress-timeout-ticks", 80));
+        boolean noTargetProgress = needsMovement
+                && stuckDetector.getNoProgressTicks() >= targetProgressTimeout;
+        if (!temporaryActionTimedOut && !noHorizontalProgress && !noTargetProgress) {
+            return false;
+        }
+        lastActionFailure = temporaryActionTimedOut ? "action-timeout"
+                : noTargetProgress ? "target-progress-watchdog" : "movement-watchdog";
+        if (bot.isDebug()) {
+            AllianceBotsPlugin.getInstance().getLogger().info("STUCK WATCHDOG: bot=" + bot.getNPC().getName()
+                    + " state=" + bot.getState()
+                    + " movementOwner=" + movementController.getOwner()
+                    + " navigatorActive=" + movementController.isNavigatorActive()
+                    + " buildingEnabled=" + isConstructionEnabled()
+                    + " blocksAvailable=" + bot.getBotInventory().count(getConfiguredBuildMaterial())
+                    + " lastFailure=" + lastActionFailure);
+        }
+        resumeNormalMovement(target, tick, lastActionFailure);
+        return true;
+    }
+
+    private void resumeNormalMovement(Player target, long tick, String reason) {
+        if (bot.getState() == BotState.KNOCKBACK) {
+            return;
+        }
+        int previousSlot = buildPreviousSlot;
+        cancelTap();
+        cancelTower();
+        cancelBridge();
+        cancelBreaking();
+        supportPlaceTicks = 0;
+        supportPlaceDelayTicks = 0;
+        clearBuildSelection();
+        if (previousSlot >= 0 && previousSlot <= 8) {
+            bot.getBotInventory().selectHotbarSlot(previousSlot);
+            bot.syncHeldItem();
+        }
+        bridgeBlocksPlaced = 0;
+        movementLockTicks = 0;
+        lockedMovementDirection = null;
+        stuckTicks = 0;
+        stuckDetector.reset(bot.getNPC().getEntity() == null ? null : bot.getNPC().getEntity().getLocation(),
+                target == null ? null : target.getLocation());
+        movementController.release();
+        lastActionFailure = reason;
+        lastMovementLocation = bot.getNPC().getEntity() == null ? null
+                : bot.getNPC().getEntity().getLocation().clone();
+        lastHorizontalMovementTick = tick;
+        if (target != null && isValidTarget(target)) {
+            Navigator navigator = bot.getNPC().getNavigator();
+            movementController.forceRepath(target, true, reason);
+            bot.setState(BotState.CHASE);
+        } else {
+            movementController.stop();
+            bot.setState(BotState.IDLE);
+        }
+    }
+
+    private boolean isEnvironmentAction() {
+        BotState state = bot.getState();
+        return isConstructionEnabled() && (state == BotState.PLACE_SINGLE_BLOCK
+                || state == BotState.TOWER_PREPARE
+                || state == BotState.TOWER_JUMP
+                || state == BotState.TOWER_PLACE
+                || state == BotState.TOWER_LAND
+                || state == BotState.BREAK_BLOCK);
+    }
+
+    private void startTower(Player player) {
+        towerActive = true;
+        bridgeActive = false;
+        towerBlocksPlaced = 0;
+        towerStartBlockY = player == null ? 0 : player.getLocation().getBlockY();
+        bot.setState(BotState.TOWER_PREPARE);
+    }
+
+    private void cancelTower() {
+        int previousSlot = buildPreviousSlot;
+        towerActive = false;
+        towerBlocksPlaced = 0;
+        towerStartBlockY = 0;
+        supportPlaceTicks = 0;
+        supportPlaceDelayTicks = 0;
+        clearBuildSelection();
+        Entity entity = bot.getNPC() == null ? null : bot.getNPC().getEntity();
+        if (entity instanceof Player && previousSlot >= 0) {
+            restoreCombatSlot((Player) entity, previousSlot);
+        }
+    }
+
+    private boolean tryBridgeGap(Player player, Player target, boolean unsafeForwardPath) {
+        AllianceBotsPlugin plugin = AllianceBotsPlugin.getInstance();
+        if (player == null || target == null || plugin == null || !isConstructionEnabled()
+                || !plugin.getConfig().getBoolean("fight.building.bridge.enabled", true)
+                || plugin.getBuildFfaIntegration().isPlayerInSpawn(player)
+                || bot.getState() == BotState.KNOCKBACK) {
+            cancelBridge();
+            return false;
+        }
+        if (!unsafeForwardPath) {
+            return false;
+        }
+        if (!bridgeActive) {
+            if (stuckTicks < getBuildStuckTicks()) {
+                return false;
+            }
+            bridgeActive = true;
+            bridgeBlocksPlaced = 0;
+        }
+        int maxBlocks = Math.max(1, plugin.getConfig()
+                .getInt("fight.building.bridge.maximum-blocks-per-attempt", 12));
+        if (bridgeBlocksPlaced >= maxBlocks) {
+            cancelBridge();
+            return false;
+        }
+        if (buildCooldownTicks > 0) {
+            bot.setState(BotState.STUCK_ANALYSIS);
+            return true;
+        }
+        if (!hasBuildBlockAvailable(player, plugin) || !prepareBuildItem(player, plugin)) {
+            cancelBridge();
+            return false;
+        }
+        if (buildSelectionTicks > 0) {
+            buildSelectionTicks--;
+            bot.setState(BotState.PLACE_SINGLE_BLOCK);
+            return true;
+        }
+        Block bridgeBlock = getBridgePlacementBlock(player, target);
+        if (!canPlaceSupportBlock(player, bridgeBlock)) {
+            cancelBridge();
+            return false;
+        }
+        int slot = buildSelectedSlot;
+        ItemStack stack = slot < 0 ? null : player.getInventory().getItem(slot);
+        if (stack == null || stack.getType() == Material.AIR || !stack.getType().isBlock()) {
+            cancelBridge();
+            return false;
+        }
+        int previousSlot = buildPreviousSlot >= 0 ? buildPreviousSlot : player.getInventory().getHeldItemSlot();
+        player.getInventory().setHeldItemSlot(slot);
+        bot.syncBotInventory(player);
+        bot.syncHeldItem();
+        rotationController.lookAtDirection(bridgeBlock.getLocation().toVector().add(new Vector(0.5D, 0.5D, 0.5D))
+                .subtract(player.getEyeLocation().toVector()), false);
+        PlayerAnimation.ARM_SWING.play(player);
+        boolean registered = plugin.getBuildFfaIntegration().placeBotBlock(player, bridgeBlock, stack);
+        if (!registered && plugin.getConfig().getBoolean("fight.building.require-ffa-registration", true)) {
+            restoreCombatSlot(player, previousSlot);
+            clearBuildSelection();
+            cancelBridge();
+            return false;
+        }
+        consumeBuildBlock(player, slot);
+        restoreCombatSlot(player, previousSlot);
+        clearBuildSelection();
+        bridgeBlocksPlaced++;
+        buildCooldownTicks = Math.max(1, plugin.getConfig()
+                .getInt("fight.building.bridge.cooldown-ticks", 6));
+        bot.setState(BotState.PLACE_SINGLE_BLOCK);
+        return true;
+    }
+
+    private boolean holdAtUnsafeEdge(Player player, Player target) {
+        AllianceBotsPlugin plugin = AllianceBotsPlugin.getInstance();
+        if (player == null || target == null || plugin == null) {
+            return false;
+        }
+        Vector toward = horizontalDirection(player.getLocation(), target.getLocation());
+        if (toward == null) {
+            return false;
+        }
+        int landingDistance = findGapLandingDistance(player, toward, Math.max(1, plugin.getConfig()
+                .getInt("fight.navigation.gap-jump.max-gap-blocks", 3)));
+        int immediateMax = Math.max(1, plugin.getConfig()
+                .getInt("fight.navigation.gap-jump.immediate-max-gap-blocks", 1));
+        if (landingDistance > 0 && landingDistance - 1 <= immediateMax) {
+            return false;
+        }
+        Vector detour = findSafeEdgeDetour(player, target, toward);
+        if (detour != null) {
+            double speed = plugin.getConfig().getDouble("fight.navigation.safety.edge-avoid-speed", 0.18D);
+            movementController.applyManual(player, new MovementIntent(detour, speed, true, false, false,
+                    MovementPriority.COMBAT_MOVEMENT));
+            bot.setState(BotState.CHASE);
+            return true;
+        }
+        stopNavigation();
+        Vector velocity = player.getVelocity();
+        velocity.setX(0.0D);
+        velocity.setZ(0.0D);
+        player.setVelocity(velocity);
+        bot.setState(BotState.STUCK_ANALYSIS);
+        return true;
+    }
+
+    private Vector findSafeEdgeDetour(Player player, Player target, Vector toward) {
+        AllianceBotsPlugin plugin = AllianceBotsPlugin.getInstance();
+        double distance = plugin == null ? 1.05D : plugin.getConfig()
+                .getDouble("fight.navigation.safety.edge-detour-distance", 1.05D);
+        Vector left = new Vector(-toward.getZ(), 0.0D, toward.getX()).normalize();
+        Vector right = left.clone().multiply(-1.0D);
+        boolean leftFirst = bot.getNPC() == null || bot.getNPC().getId() % 2 == 0;
+        Vector preferredSide = leftFirst ? left : right;
+        Vector otherSide = leftFirst ? right : left;
+        Vector[] candidates = new Vector[] {
+            preferredSide,
+            toward.clone().add(preferredSide).normalize(),
+            otherSide,
+            toward.clone().add(otherSide).normalize()
+        };
+        for (Vector candidate : candidates) {
+            Location firstStep = player.getLocation().clone().add(candidate.clone().multiply(0.52D));
+            Location nextStep = player.getLocation().clone().add(candidate.clone().multiply(distance));
+            if (!isSafeLandingLocation(firstStep) || !isSafeLandingLocation(nextStep)
+                    || isWallInDirection(player, candidate, 0.6D)) {
+                continue;
+            }
+            return candidate;
+        }
+        return null;
+    }
+
+    private Block getBridgePlacementBlock(Player player, Player target) {
+        Vector direction = horizontalDirection(player.getLocation(), target.getLocation());
+        if (direction == null) {
+            return null;
+        }
+        int x = Math.abs(direction.getX()) >= Math.abs(direction.getZ())
+                ? (direction.getX() >= 0.0D ? 1 : -1) : 0;
+        int z = x == 0 ? (direction.getZ() >= 0.0D ? 1 : -1) : 0;
+        Block ground = player.getLocation().getBlock().getRelative(0, -1, 0);
+        return ground.getRelative(x, 0, z);
+    }
+
+    private void cancelBridge() {
+        if (!bridgeActive) {
+            return;
+        }
+        bridgeActive = false;
+        bridgeBlocksPlaced = 0;
+        restorePreparedBuildItem();
+    }
+
+    private boolean canContinueTower(Player player, Player target, AllianceBotsPlugin plugin) {
+        if (!towerActive || player == null || target == null || plugin == null) {
+            return false;
+        }
+        if (!shouldTowerToward(player, target, plugin)) {
+            return false;
+        }
+        int maxBlocks = Math.max(1, plugin.getConfig()
+                .getInt("fight.building.tower.maximum-blocks-per-attempt", 6));
+        if (towerBlocksPlaced >= maxBlocks) {
+            return false;
+        }
+        int maxHeightGain = Math.max(1, plugin.getConfig()
+                .getInt("fight.building.tower.maximum-height-gain", 6));
+        if (player.getLocation().getBlockY() - towerStartBlockY >= maxHeightGain) {
+            return false;
+        }
+        return hasBuildBlockAvailable(player, plugin) && hasTowerHeadroom(player);
+    }
+
+    private boolean shouldTowerToward(Player player, Player target, AllianceBotsPlugin plugin) {
+        if (player == null || target == null || plugin == null
+                || !plugin.getConfig().getBoolean("fight.building.tower.enabled", true)
+                || !player.getWorld().equals(target.getWorld())) {
+            return false;
+        }
+        double yDelta = target.getLocation().getY() - player.getLocation().getY();
+        double minYDelta = plugin.getConfig().getDouble("fight.building.tower.start-y-threshold", 1.35D);
+        if (yDelta < minYDelta) {
+            return false;
+        }
+        double maxHorizontal = plugin.getConfig()
+                .getDouble("fight.building.tower.maximum-horizontal-distance", 5.5D);
+        return horizontalDistanceSquared(player.getLocation(), target.getLocation()) <= maxHorizontal * maxHorizontal;
+    }
+
+    private double horizontalDistanceSquared(Location first, Location second) {
+        if (first == null || second == null || !first.getWorld().equals(second.getWorld())) {
+            return Double.MAX_VALUE;
+        }
+        double x = first.getX() - second.getX();
+        double z = first.getZ() - second.getZ();
+        return x * x + z * z;
+    }
+
+    private boolean hasBuildBlockAvailable(Player player, AllianceBotsPlugin plugin) {
+        if (player == null || plugin == null) {
+            return false;
+        }
+        Material configuredMaterial = getConfiguredBuildMaterial();
+        if (!plugin.getConfig().getBoolean("fight.building.require-inventory-block", true)) {
+            return true;
+        }
+        return findBuildBlockSlot(player, configuredMaterial) >= 0;
+    }
+
+    private boolean hasTowerHeadroom(Player player) {
+        if (player == null) {
+            return false;
+        }
+        Block feet = player.getLocation().getBlock();
+        return !feet.getRelative(0, 2, 0).getType().isSolid()
+                && !feet.getRelative(0, 3, 0).getType().isSolid();
     }
 
     private Block getSelfSupportPlacementBlock(Player player) {
@@ -642,7 +1475,7 @@ public final class FightBotController {
 
     private int findBuildBlockSlot(Player player, Material configuredMaterial) {
         ItemStack[] contents = player.getInventory().getContents();
-        for (int i = 0; i < Math.min(9, contents.length); i++) {
+        for (int i = 0; i < contents.length; i++) {
             ItemStack item = contents[i];
             if (item == null || item.getAmount() <= 0 || item.getType() == Material.AIR || !item.getType().isBlock()) {
                 continue;
@@ -686,38 +1519,232 @@ public final class FightBotController {
             item.setAmount(item.getAmount() - 1);
         }
         player.updateInventory();
+        bot.syncBotInventory(player);
     }
 
-    private void restoreCombatSlot(Player player, int previousSlot) {
-        int weaponSlot = findWeaponSlot(player);
-        int slot = weaponSlot >= 0 ? weaponSlot : previousSlot;
-        if (slot >= 0 && slot <= 8) {
-            player.getInventory().setHeldItemSlot(slot);
+    private boolean prepareBuildItem(Player player, AllianceBotsPlugin plugin) {
+        if (buildSelectedSlot >= 0) {
+            return player.getInventory().getItem(buildSelectedSlot) != null;
         }
-        AllianceBotsPlugin.getInstance().getBuildFfaIntegration().syncHeldItem(player);
-    }
-
-    private boolean selectWeaponSlot(Player player) {
-        int weaponSlot = findWeaponSlot(player);
-        if (weaponSlot < 0 || weaponSlot > 8) {
+        int sourceSlot = findBuildBlockSlot(player, getConfiguredBuildMaterial());
+        if (sourceSlot < 0) {
+            return !plugin.getConfig().getBoolean("fight.building.require-inventory-block", true);
+        }
+        int hotbarSlot = moveToHotbar(player, sourceSlot);
+        if (hotbarSlot < 0) {
             return false;
         }
-        if (player.getInventory().getHeldItemSlot() != weaponSlot) {
-            player.getInventory().setHeldItemSlot(weaponSlot);
-            AllianceBotsPlugin.getInstance().getBuildFfaIntegration().syncHeldItem(player);
-        }
+        buildPreviousSlot = player.getInventory().getHeldItemSlot();
+        buildSelectedSlot = hotbarSlot;
+        buildSelectionTicks = 1;
+        player.getInventory().setHeldItemSlot(hotbarSlot);
+        bot.syncBotInventory(player);
+        bot.syncHeldItem();
         return true;
     }
 
-    private int findWeaponSlot(Player player) {
+    private void clearBuildSelection() {
+        buildSelectedSlot = -1;
+        buildPreviousSlot = -1;
+        buildSelectionTicks = 0;
+    }
+
+    private void restorePreparedBuildItem() {
+        int previousSlot = buildPreviousSlot;
+        clearBuildSelection();
+        Entity entity = bot.getNPC() == null ? null : bot.getNPC().getEntity();
+        if (entity instanceof Player && previousSlot >= 0) {
+            restoreCombatSlot((Player) entity, previousSlot);
+        }
+    }
+
+    private int moveToHotbar(Player player, int sourceSlot) {
+        if (sourceSlot >= 0 && sourceSlot <= 8) {
+            return sourceSlot;
+        }
+        if (sourceSlot < 0 || sourceSlot >= player.getInventory().getContents().length) {
+            return -1;
+        }
+        int hotbarSlot = -1;
+        for (int i = 0; i < 9; i++) {
+            ItemStack item = player.getInventory().getItem(i);
+            if (item == null || item.getType() == Material.AIR) {
+                hotbarSlot = i;
+                break;
+            }
+        }
+        if (hotbarSlot < 0) {
+            for (int i = 8; i >= 0; i--) {
+                ItemStack item = player.getInventory().getItem(i);
+                if (item == null || !isWeapon(item.getType())) {
+                    hotbarSlot = i;
+                    break;
+                }
+            }
+        }
+        if (hotbarSlot < 0) {
+            return -1;
+        }
+        ItemStack selected = player.getInventory().getItem(sourceSlot);
+        ItemStack replaced = player.getInventory().getItem(hotbarSlot);
+        player.getInventory().setItem(hotbarSlot, selected);
+        player.getInventory().setItem(sourceSlot, replaced);
+        player.updateInventory();
+        bot.syncBotInventory(player);
+        return hotbarSlot;
+    }
+
+    private boolean tryBreakBlockingBlock(Player player, Player target, boolean blockedLineOfSight) {
+        AllianceBotsPlugin plugin = AllianceBotsPlugin.getInstance();
+        if (player == null || target == null || plugin == null || !isConstructionEnabled()
+                || !plugin.getConfig().getBoolean("fight.breaking.enabled", true)
+                || bot.getState() == BotState.KNOCKBACK) {
+            cancelBreaking();
+            return false;
+        }
+        Block immediateBlock = findImmediateBlockingBlock(player, target);
+        if (!blockedLineOfSight && immediateBlock == null && breakTarget == null) {
+            cancelBreaking();
+            return false;
+        }
+        int startAfter = Math.max(1, plugin.getConfig()
+                .getInt("fight.breaking.route-search-before-break-ticks", 160));
+        if (breakTarget == null && (breakCooldownTicks > 0 || stuckTicks < startAfter)) {
+            return false;
+        }
+        Block blocking = breakTarget == null
+                ? (immediateBlock == null ? findFirstBlockingBlock(player, target) : immediateBlock)
+                : breakTarget;
+        if (blocking == null) {
+            cancelBreaking();
+            return false;
+        }
+        int toolSlot = findPickaxeSlot(player);
+        if (toolSlot < 0) {
+            cancelBreaking();
+            return false;
+        }
+        toolSlot = moveToHotbar(player, toolSlot);
+        if (toolSlot < 0) {
+            cancelBreaking();
+            return false;
+        }
+        if (breakTarget == null) {
+            breakTarget = blocking;
+            breakTicks = Math.max(1, plugin.getConfig().getInt("fight.breaking.duration-ticks", 12));
+            breakPreviousSlot = player.getInventory().getHeldItemSlot();
+        }
+        stopNavigation();
+        player.getInventory().setHeldItemSlot(toolSlot);
+        bot.syncBotInventory(player);
+        bot.syncHeldItem();
+        rotationController.lookAtDirection(breakTarget.getLocation().toVector().add(new Vector(0.5D, 0.5D, 0.5D))
+                .subtract(player.getEyeLocation().toVector()), false);
+        PlayerAnimation.ARM_SWING.play(player);
+        bot.setState(BotState.BREAK_BLOCK);
+        if (--breakTicks > 0) {
+            return true;
+        }
+        boolean broken = plugin.getBuildFfaIntegration().breakFfaBlock(breakTarget);
+        if (broken) {
+            damageTool(player, toolSlot);
+            stuckTicks = 0;
+            breakCooldownTicks = Math.max(1, plugin.getConfig().getInt("fight.breaking.cooldown-ticks", 30));
+        }
+        restoreCombatSlot(player, breakPreviousSlot);
+        breakTarget = null;
+        breakTicks = 0;
+        breakPreviousSlot = -1;
+        return broken;
+    }
+
+    private Block findFirstBlockingBlock(Player player, Player target) {
+        Location start = player.getEyeLocation();
+        Vector between = target.getEyeLocation().toVector().subtract(start.toVector());
+        double distance = between.length();
+        if (distance < 0.01D) {
+            return null;
+        }
+        BlockIterator iterator = new BlockIterator(start.getWorld(), start.toVector(), between.normalize(),
+                0.0D, (int) Math.ceil(distance));
+        while (iterator.hasNext()) {
+            Block block = iterator.next();
+            if (isSameBlock(block, start) || isSameBlock(block, target.getEyeLocation())) {
+                continue;
+            }
+            if (isPathBlockingBlock(block)) {
+                return block;
+            }
+        }
+        return null;
+    }
+
+    private Block findImmediateBlockingBlock(Player player, Player target) {
+        Vector direction = horizontalDirection(player.getLocation(), target.getLocation());
+        if (direction == null) {
+            return null;
+        }
+        Location origin = player.getLocation();
+        for (double distance = 0.4D; distance <= 1.35D; distance += 0.3D) {
+            Location probe = origin.clone().add(direction.clone().multiply(distance));
+            Block feet = probe.getBlock();
+            Block body = feet.getRelative(0, 1, 0);
+            if (!isSameBlock(feet, origin) && isPathBlockingBlock(feet)) {
+                return feet;
+            }
+            if (!isSameBlock(body, origin) && isPathBlockingBlock(body)) {
+                return body;
+            }
+        }
+        return null;
+    }
+
+    private int findPickaxeSlot(Player player) {
         ItemStack[] contents = player.getInventory().getContents();
-        for (int i = 0; i < Math.min(9, contents.length); i++) {
+        for (int i = 0; i < contents.length; i++) {
             ItemStack item = contents[i];
-            if (item != null && item.getAmount() > 0 && isWeapon(item.getType())) {
+            if (item != null && item.getAmount() > 0 && item.getType().name().endsWith("_PICKAXE")) {
                 return i;
             }
         }
         return -1;
+    }
+
+    @SuppressWarnings("deprecation")
+    private void damageTool(Player player, int slot) {
+        ItemStack tool = player.getInventory().getItem(slot);
+        if (tool == null || tool.getType().getMaxDurability() <= 0) {
+            return;
+        }
+        short next = (short) (tool.getDurability() + 1);
+        if (next >= tool.getType().getMaxDurability()) {
+            player.getInventory().setItem(slot, null);
+        } else {
+            tool.setDurability(next);
+        }
+        bot.syncBotInventory(player);
+    }
+
+    private void cancelBreaking() {
+        if (breakTarget == null && breakTicks <= 0) {
+            return;
+        }
+        Entity entity = bot.getNPC() == null ? null : bot.getNPC().getEntity();
+        if (entity instanceof Player && breakPreviousSlot >= 0) {
+            restoreCombatSlot((Player) entity, breakPreviousSlot);
+        }
+        breakTarget = null;
+        breakTicks = 0;
+        breakPreviousSlot = -1;
+    }
+
+    private void restoreCombatSlot(Player player, int previousSlot) {
+        int slot = previousSlot >= 0 && previousSlot <= 8
+                ? previousSlot : bot.getBotInventory().getPreviousHotbarSlot();
+        if (slot >= 0 && slot <= 8) {
+            bot.getBotInventory().selectHotbarSlot(slot);
+        }
+        bot.syncHeldItem();
     }
 
     private boolean isWeapon(Material material) {
@@ -733,26 +1760,281 @@ public final class FightBotController {
                 .getInt("fight.building.combat-lock-ticks", 40));
     }
 
+    private void updateRouteProgress(Entity entity, Player target, long tick) {
+        if (!(entity instanceof Player) || target == null || !entity.getWorld().equals(target.getWorld())) {
+            resetRouteProgress();
+            return;
+        }
+        double distance = entity.getLocation().distance(target.getLocation());
+        if (routeProgressTargetId == null || !routeProgressTargetId.equals(target.getUniqueId())) {
+            routeProgressTargetId = target.getUniqueId();
+            routeBestDistance = distance;
+            routeLastProgressTick = tick;
+            routeNoProgressTicks = 0;
+            clearRoute("target-changed");
+            routePlanCooldown = 0;
+            return;
+        }
+        double minimumProgress = Math.max(0.15D, AllianceBotsPlugin.getInstance().getConfig()
+                .getDouble("fight.ai.route-planner.minimum-target-progress", 0.35D));
+        if (routeBestDistance < 0.0D || distance <= routeBestDistance - minimumProgress) {
+            routeBestDistance = distance;
+            routeLastProgressTick = tick;
+            routeNoProgressTicks = 0;
+            return;
+        }
+        if (distance <= Math.max(1.0D, bot.getSettings().getPreferredDistance())) {
+            routeBestDistance = distance;
+            routeLastProgressTick = tick;
+            routeNoProgressTicks = 0;
+            return;
+        }
+        routeNoProgressTicks = routeLastProgressTick < 0L ? 0
+                : (int) Math.min(Integer.MAX_VALUE, tick - routeLastProgressTick);
+    }
+
+    private boolean shouldUseRoutePlanner(Player player, Player target, double preferredDistance,
+            boolean blockedLineOfSight, boolean unsafeForwardPath) {
+        AllianceBotsPlugin plugin = AllianceBotsPlugin.getInstance();
+        if (plugin == null || !plugin.getConfig().getBoolean("fight.ai.route-planner.enabled", true)
+                || player == null || target == null || !player.getWorld().equals(target.getWorld())
+                || !isGrounded(player)) {
+            return false;
+        }
+        if (player.getLocation().distanceSquared(target.getLocation())
+                <= (preferredDistance + 0.35D) * (preferredDistance + 0.35D)) {
+            return false;
+        }
+        if (blockedLineOfSight || unsafeForwardPath || hasOneBlockObstacle(player, target)) {
+            return true;
+        }
+        double yDifference = Math.abs(target.getLocation().getY() - player.getLocation().getY());
+        if (yDifference >= plugin.getConfig().getDouble("fight.navigation.platform-y-threshold", 1.35D)) {
+            return true;
+        }
+        int triggerTicks = Math.max(10, plugin.getConfig()
+                .getInt("fight.ai.route-planner.trigger-no-progress-ticks", 30));
+        // If the target is visible at the same height, direct combat movement
+        // is more reliable than a precomputed terrain route.
+        return routeNoProgressTicks >= triggerTicks;
+    }
+
+    private boolean patrol(Player player) {
+        AllianceBotsPlugin plugin = AllianceBotsPlugin.getInstance();
+        if (!plugin.getConfig().getBoolean("fight.ffa.patrol", true)
+                || !plugin.getConfig().getBoolean("fight.ai.route-planner.enabled")
+                || !plugin.getBuildFfaIntegration().isFfaWorld(player.getWorld()) || !player.isOnGround()) return false;
+        Location here = player.getLocation();
+        if (patrolGoal != null && (!player.getWorld().equals(patrolGoal.getWorld())
+                || here.distanceSquared(patrolGoal) < 1 || currentTick >= nextPatrol)) {
+            patrolGoal = null;
+            clearRoute("patrol-ended");
+            nextPatrol = currentTick + 10;
+        }
+        if (patrolGoal == null) {
+            if (currentTick < nextPatrol || routePlanCooldown > 0) return false;
+            nextPatrol = currentTick + 20;
+            for (int attempt = 0; attempt < 12; attempt++) {
+                int dx = random.nextInt(21) - 10, dz = random.nextInt(21) - 10;
+                if (dx * dx + dz * dz < 25) continue;
+                Location point = new Location(player.getWorld(), here.getBlockX() + dx + 0.5,
+                        here.getBlockY() + random.nextInt(3) - 1, here.getBlockZ() + dz + 0.5);
+                if (routePlanner.canStand(point)) {
+                    patrolGoal = point;
+                    nextPatrol = currentTick + 120;
+                    break;
+                }
+            }
+        }
+        if (patrolGoal == null) return false;
+        if (followPlannedRoute(player, patrolGoal)) {
+            movementDecision = "patrol";
+            return true;
+        }
+        patrolGoal = null;
+        nextPatrol = currentTick + 10;
+        return false;
+    }
+
+    private boolean followPlannedRoute(Player player, Location goal) {
+        FileConfiguration cfg = AllianceBotsPlugin.getInstance().getConfig();
+        String key = "fight.ai.route-planner.";
+        Location here = player.getLocation();
+        double shift = Math.max(1, cfg.getDouble(key + "replan-target-move-distance", 2.5));
+        if (routePlanTargetLocation != null && (!goal.getWorld().equals(routePlanTargetLocation.getWorld())
+                || goal.distanceSquared(routePlanTargetLocation) >= shift * shift)) {
+            clearRoute("target-moved");
+            routePlanCooldown = Math.min(5, routePlanCooldown);
+        }
+        if (routeWaypoints.isEmpty()) {
+            if (routePlanCooldown > 0) return false;
+            int gaps = cfg.getBoolean("fight.ai.allow-parkour-jumps")
+                    && cfg.getBoolean("fight.navigation.gap-jump.enabled")
+                    && cfg.getBoolean("fight.jump.enabled")
+                    ? cfg.getInt("fight.navigation.gap-jump.max-gap-blocks", 2) : 0;
+            int radius = Math.max(8, Math.min(48, cfg.getInt(key + "search-radius", 32)));
+            if (horizontalDistance(here, goal) > radius + 1) return false;
+            if (!AllianceBotsPlugin.getInstance().getBotManager().reserveSearch()) return false;
+            RoutePlanner.Result result = routePlanner.plan(here, goal, radius,
+                    Math.min(1500, cfg.getInt(key + "max-nodes", 900)),
+                    cfg.getInt("fight.navigation.safety.maximum-safe-drop-blocks", 3),
+                    cfg.getInt(key + "waypoint-step-blocks", 4),
+                    Math.min(0.85, cfg.getDouble(key + "goal-distance", 0.8)), gaps);
+            routePlanCooldown = Math.max(5, cfg.getInt(key + "replan-cooldown-ticks", 40));
+            if (!result.hasRoute()) {
+                routeStatus = "no-safe-route nodes=" + result.getVisitedNodes();
+                return false;
+            }
+            routeWaypoints = result.getWaypoints();
+            routeOrigin = new Location(here.getWorld(), here.getBlockX() + 0.5, here.getBlockY(), here.getBlockZ() + 0.5);
+            routePlanTargetLocation = goal;
+            routeWaypointStartedTick = currentTick;
+        }
+        double reach = Math.min(0.35, Math.max(0.12, cfg.getDouble(key + "waypoint-reach-distance", 0.30)));
+        while (routeWaypointIndex < routeWaypoints.size()
+                && here.distanceSquared(routeWaypoints.get(routeWaypointIndex)) <= reach * reach) {
+            routeOrigin = routeWaypoints.get(routeWaypointIndex++);
+            routeWaypointStartedTick = currentTick;
+        }
+        if (routeWaypointIndex >= routeWaypoints.size()) {
+            clearRoute("finished");
+            return false;
+        }
+        Location next = routeWaypoints.get(routeWaypointIndex);
+        if (!routePlanner.canStand(next) || currentTick - routeWaypointStartedTick > 45
+                || horizontalDistance(here, routeOrigin) > horizontalDistance(routeOrigin, next) + 1) {
+            clearRoute("route-invalid");
+            routePlanCooldown = 5;
+            return false;
+        }
+        double span = horizontalDistance(routeOrigin, next);
+        Location forward = here.clone().add(next.toVector().subtract(here.toVector()).normalize().multiply(Math.min(0.65, here.distance(next))));
+        boolean gap = span >= 2 && cfg.getBoolean("fight.ai.allow-parkour-jumps")
+                && cfg.getBoolean("fight.navigation.gap-jump.enabled") && cfg.getBoolean("fight.jump.enabled")
+                && span <= 1 + cfg.getInt("fight.navigation.gap-jump.max-gap-blocks", 2)
+                && routePlanner.canJump(routeOrigin, next);
+        stopNavigation();
+        setSprinting(player, true);
+        bot.setState(BotState.SPRINTING);
+        if (gap) {
+            if (here.distanceSquared(routeOrigin) > 1.0) {
+                clearRoute("displaced");
+                return false;
+            }
+            if (here.distanceSquared(routeOrigin) > 0.13 || !player.isOnGround() || jumpCooldown > 0) {
+                steerTo(player, routeOrigin, 0.16, false);
+            } else {
+                jumpLanding = next;
+                takeoffTick = currentTick;
+                jumpCooldown = Math.max(1, cfg.getInt("fight.navigation.gap-jump.cooldown-ticks", 10));
+                steerTo(player, next, 0.30, true);
+            }
+        } else if (span >= 2 && (!routePlanner.canStand(forward) || next.getBlockY() != here.getBlockY())) {
+            clearRoute("path-changed");
+            routePlanCooldown = 3;
+            dampUnsafeHorizontalVelocity(player);
+        } else {
+            boolean up = next.getY() - here.getY() > 0.6 && player.isOnGround();
+            if (up) {
+                jumpLanding = next;
+                takeoffTick = currentTick;
+            }
+            steerTo(player, next, 0.24, up);
+        }
+        routeStatus = "following " + (routeWaypointIndex + 1) + "/" + routeWaypoints.size();
+        return true;
+    }
+
+    private void steerTo(Player player, Location destination, double speed, boolean jump) {
+        Vector delta = destination.toVector().subtract(player.getLocation().toVector()).setY(0);
+        if (delta.lengthSquared() > speed * speed) delta.normalize().multiply(speed);
+        delta.setY(jump ? 0.42 : player.getVelocity().getY());
+        player.setVelocity(delta);
+    }
+
+    private double horizontalDistance(Location first, Location second) {
+        double x = first.getX() - second.getX();
+        double z = first.getZ() - second.getZ();
+        return Math.sqrt(x * x + z * z);
+    }
+
+    private void clearRoute(String status) {
+        routeOrigin = null;
+        routeWaypoints = Collections.emptyList();
+        routeWaypointIndex = 0;
+        routeWaypointStartedTick = -1L;
+        routePlanTargetLocation = null;
+        routeStatus = status;
+    }
+
+    private void resetRouteProgress() {
+        routeProgressTargetId = null;
+        routeBestDistance = -1.0D;
+        routeLastProgressTick = -1L;
+        routeNoProgressTicks = 0;
+    }
+
     private void configureNavigator(Navigator navigator, double distanceMargin) {
+        configureNavigator(navigator, distanceMargin, false);
+    }
+
+    private double getPathNodeDistanceMargin() {
+        return Math.max(0.15D, Math.min(0.75D, AllianceBotsPlugin.getInstance().getConfig()
+                .getDouble("fight.navigation.navigator.path-node-distance-margin", 0.35D)));
+    }
+
+    private void configureNavigator(Navigator navigator, double distanceMargin, boolean routeMode) {
         float speed = (float) bot.getSettings().getMovementSpeed();
-        navigator.getLocalParameters()
+        int configuredUpdateRate = AllianceBotsPlugin.getInstance().getConfig()
+                .getInt("fight.navigation.path-update-rate-ticks", 6);
+        int routeUpdateRate = AllianceBotsPlugin.getInstance().getConfig()
+                .getInt("fight.ai.route-path-update-ticks", 20);
+        int configuredStationaryTicks = AllianceBotsPlugin.getInstance().getConfig()
+                .getInt("fight.navigation.stationary-ticks", 30);
+        int routeStationaryTicks = AllianceBotsPlugin.getInstance().getConfig()
+                .getInt("fight.ai.route-stationary-ticks", 60);
+        configureNavigatorParameters(navigator.getDefaultParameters(), speed, distanceMargin,
+                routeMode ? routeUpdateRate : configuredUpdateRate,
+                routeMode ? routeStationaryTicks : configuredStationaryTicks);
+        if (navigator.getLocalParameters() != navigator.getDefaultParameters()) {
+            configureNavigatorParameters(navigator.getLocalParameters(), speed, distanceMargin,
+                    routeMode ? routeUpdateRate : configuredUpdateRate,
+                    routeMode ? routeStationaryTicks : configuredStationaryTicks);
+        }
+    }
+
+    private void configureNavigatorParameters(NavigatorParameters parameters, float speed,
+            double distanceMargin, int updateRate, int stationaryTickLimit) {
+        parameters
                 .baseSpeed(speed)
                 .speedModifier(speed)
                 .distanceMargin(distanceMargin)
                 .pathDistanceMargin(distanceMargin)
-                .updatePathRate(Math.max(1, AllianceBotsPlugin.getInstance().getConfig()
-                        .getInt("fight.navigation.path-update-rate-ticks", 6)))
-                .stationaryTicks(Math.max(10, AllianceBotsPlugin.getInstance().getConfig()
-                        .getInt("fight.navigation.stationary-ticks", 30)))
+                .updatePathRate(Math.max(1, updateRate))
+                .stationaryTicks(Math.max(10, stationaryTickLimit))
                 .range((float) Math.max(bot.getSettings().getDetectRange(),
                         AllianceBotsPlugin.getInstance().getConfig()
-                                .getDouble("fight.navigation.platform-target-detect-range", 96.0D)));
+                                .getDouble("fight.navigation.platform-target-detect-range", 96.0D)))
+                .useNewPathfinder(AllianceBotsPlugin.getInstance().getConfig()
+                        .getBoolean("fight.navigation.navigator.use-new-pathfinder", false));
+        if (AllianceBotsPlugin.getInstance().getConfig()
+                .getBoolean("fight.navigation.disable-stuck-teleport", true)) {
+            // Citizens defaults to TeleportStuckAction, which can put a player
+            // NPC at its target inside a wall. A failed path must cancel instead.
+            parameters.stuckAction(null);
+        }
     }
 
     private boolean shouldUsePathfinder(Entity entity, Player target, boolean blockedLineOfSight) {
         AllianceBotsPlugin plugin = AllianceBotsPlugin.getInstance();
         if (plugin == null || !plugin.getConfig().getBoolean("fight.navigation.use-pathfinder-for-platforms", true)) {
             return false;
+        }
+        if (plugin.getConfig().getBoolean("fight.ai.route-first-navigation", false)) {
+            return true;
+        }
+        if (plugin.getConfig().getBoolean("fight.navigation.prefer-pathfinder", false)) {
+            return true;
         }
         if (blockedLineOfSight && plugin.getConfig()
                 .getBoolean("fight.navigation.pathfinder-when-line-of-sight-blocked", true)) {
@@ -763,9 +2045,34 @@ public final class FightBotController {
         if (yDifference >= threshold) {
             return true;
         }
+        int afterStuckTicks = Math.max(1, plugin.getConfig()
+                .getInt("fight.navigation.pathfinder-after-stuck-ticks", 10));
+        if (Math.max(stuckTicks, stuckDetector.getNoProgressTicks()) >= afterStuckTicks) {
+            return true;
+        }
         return entity instanceof Player
                 && target.getLocation().getBlockY() > entity.getLocation().getBlockY()
                 && !hasClearPathSight((Player) entity, target);
+    }
+
+    private void updateAim(Entity entity, Player target) {
+        if (!(entity instanceof Player) || target == null) {
+            return;
+        }
+        double distance = entity.getLocation().distance(target.getLocation());
+        double combatAimRange = Math.max(bot.getSettings().getSwingRange(), bot.getSettings().getHitRange()) + 0.75D;
+        boolean pathfinderOwnsAim = movementController.isUsingPathfinder()
+                && movementController.isNavigatorActive()
+                && distance > combatAimRange
+                && !hasClearPathSight((Player) entity, target);
+        if (pathfinderOwnsAim) {
+            // Citizens needs body yaw along its next path node. Forcing the NPC
+            // to stare through a wall makes 1.8 player navigation circle.
+            aimOwner = "NAVIGATOR";
+            return;
+        }
+        aimOwner = "TARGET";
+        rotationController.lookAt(target);
     }
 
     private boolean hasClearPathSight(Player player, Player target) {
@@ -1095,12 +2402,633 @@ public final class FightBotController {
                 + " wTapCooldown=" + tapCooldownTicks);
     }
 
+    private void debugMovement(Player player, Player target) {
+        if (!bot.isDebug() || player == null || target == null) {
+            return;
+        }
+        if (debugMovementTicks-- > 0) {
+            return;
+        }
+        debugMovementTicks = Math.max(1, AllianceBotsPlugin.getInstance().getConfig()
+                .getInt("fight.debug.interval-ticks", 20));
+        Vector velocity = player.getVelocity();
+        ItemStack selectedItem = bot.getBotInventory().getSelectedItem();
+        ItemStack displayedItem = player.getItemInHand();
+        Navigator navigator = bot.getNPC().getNavigator();
+        PathStrategy strategy = navigator.getPathStrategy();
+        AllianceBotsPlugin.getInstance().getLogger().info("debug " + bot.getNPC().getName()
+                + " build=" + AllianceBotsPlugin.BUILD_REVISION
+                + " state=" + bot.getState()
+                + " stateTicks=" + Math.max(0L, lastObservedTick - stateEnteredTick)
+                + " movementOwner=" + movementController.getOwner()
+                + " navigatorActive=" + movementController.isNavigatorActive()
+                + " buildingEnabled=" + isConstructionEnabled()
+                + " currentBuildAction=" + (hasConstructionAction() ? bot.getState() : "NONE")
+                + " lastFailure=" + lastActionFailure
+                + " actualVelocity=" + String.format(java.util.Locale.US, "%.3f,%.3f,%.3f",
+                        velocity.getX(), velocity.getY(), velocity.getZ())
+                + " distanceToTarget=" + String.format(java.util.Locale.US, "%.2f",
+                        player.getLocation().distance(target.getLocation()))
+                + " horizontalDistance=" + String.format(java.util.Locale.US, "%.2f",
+                        horizontalDistance(player.getLocation(), target.getLocation()))
+                + " targetYDelta=" + String.format(java.util.Locale.US, "%.2f",
+                        target.getLocation().getY() - player.getLocation().getY())
+                + " blockCollision=" + BlockCollisionResolver.isInsideCollision(player)
+                + " grounded=" + isGrounded(player)
+                + " rawOnGround=" + player.isOnGround()
+                + " supportSamples=" + getSupportSampleCount(player)
+                + " stableSupport=" + hasStableSupport(player)
+                + " stepableSupport=" + hasStepableSupport(player)
+                + " activelyFalling=" + isActivelyFalling(player)
+                + " stationaryTicks=" + stuckTicks
+                + " noTargetProgressTicks=" + stuckDetector.getNoProgressTicks()
+                + " lastMovementDistance=" + String.format(java.util.Locale.US, "%.3f",
+                        stuckDetector.getLastMovementDistance())
+                + " lastTargetProgress=" + String.format(java.util.Locale.US, "%.3f",
+                        stuckDetector.getLastTargetProgress())
+                + " progressMode=" + stuckDetector.getProgressMode()
+                + " progressGoal=" + describeLocation(stuckDetector.getTrackedProgressGoal())
+                + " progressGoalDistance=" + String.format(java.util.Locale.US, "%.3f",
+                        stuckDetector.getProgressGoalDistance())
+                + " lastRouteProgress=" + String.format(java.util.Locale.US, "%.3f",
+                        stuckDetector.getLastRouteProgress())
+                + " routeAnchorDisplacement=" + String.format(java.util.Locale.US, "%.3f",
+                        stuckDetector.getRouteAnchorDisplacement())
+                + " yaw=" + String.format(java.util.Locale.US, "%.1f", player.getLocation().getYaw())
+                + " pitch=" + String.format(java.util.Locale.US, "%.1f", player.getLocation().getPitch())
+                + " aimOwner=" + aimOwner
+                + " lineOfSight=" + hasClearPathSight(player, target)
+                + " routeStatus=" + routeStatus
+                + " routeWaypoint=" + routeWaypointIndex + "/" + routeWaypoints.size()
+                + " routeNoProgressTicks=" + routeNoProgressTicks
+                + " edgeDetourTicks=" + edgeDetourTicks
+                + " emptyPathTicks=" + emptyNavigatorPathTicks
+                + " emptyPathFallbacks=" + emptyPathFallbackCount
+                + " consecutiveEmptyFallbacks=" + consecutiveEmptyPathFallbacks
+                + " emptyRecoveryGraceTicks=" + emptyPathRecoveryGraceTicks
+                + " emptyForceRepathCooldown=" + emptyPathForceRepathCooldown
+                + " lastEmptyPathFallback=" + lastEmptyPathFallback
+                + " pathRequestAge=" + (lastPathRequestTick < 0L ? -1L : currentTick - lastPathRequestTick)
+                + " lastPathAge=" + (lastPathAvailableTick < 0L ? -1L : currentTick - lastPathAvailableTick)
+                + " movementDecision=" + movementDecision
+                + " pathJumpAssist=" + pathJumpAssist
+                + " pathJumpCount=" + pathJumpCount
+                + " pathStepSafety=" + pathStepSafety
+                + " lastStableGround=" + describeLocation(lastStableGroundLocation)
+                + " ticksSinceStable=" + (lastStableGroundTick < 0L ? -1L : currentTick - lastStableGroundTick)
+                + " fallOrigin=" + describeLocation(fallOriginLocation)
+                + " fallOriginDecision=" + fallOriginDecision
+                + " fallOriginPathSafety=" + fallOriginPathSafety
+                + " controlledLanding=" + describeLocation(controlledLandingLocation)
+                + " controlledLandingDrop=" + controlledLandingDrop
+                + " controlledLandingTicks=" + controlledLandingTicks
+                + " controlledLandingSupportSamples=" + getLandingSupportSamples(controlledLandingLocation)
+                + " localStep=" + describeLocation(localStepDestination)
+                + " localStepTicks=" + localStepTicks
+                + " localStepReason=" + localStepReason
+                + " recentLocalSteps=" + recentLocalStepBlocks.size()
+                + " movementLockTicks=" + movementLockTicks
+                + " tapReleaseTicks=" + tapReleaseTicks
+                + " tapResumeTicks=" + tapResumeTicks
+                + " selectedSlot=" + bot.getBotInventory().getSelectedHotbarSlot()
+                + " selectedInventoryItem=" + describeItem(selectedItem)
+                + " displayedHeldItem=" + describeItem(displayedItem)
+                + " heldItemMismatch=" + !sameItem(selectedItem, displayedItem)
+                + " buildingBlocks=" + bot.getBotInventory().count(getConfiguredBuildMaterial()));
+        AllianceBotsPlugin.getInstance().getLogger().info("debug-path " + bot.getNPC().getName()
+                + " navigatorPaused=" + navigator.isPaused()
+                + " requestedPathfinder=" + movementController.isUsingPathfinder()
+                + " locationTarget=" + movementController.isUsingLocationTarget()
+                + " useNewPathfinder=" + navigator.getLocalParameters().useNewPathfinder()
+                + " targetType=" + navigator.getTargetType()
+                + " strategy=" + (strategy == null ? "none" : strategy.getClass().getSimpleName())
+                + " cancelReason=" + (strategy == null ? "none" : strategy.getCancelReason())
+                + " navigatorTarget=" + describeLocation(navigator.getTargetAsLocation())
+                + " currentDestination=" + describeLocation(getCurrentNavigationDestination())
+                + " path=" + describePath(strategy, player.getLocation())
+                + " navReason=" + movementController.getLastNavigationReason()
+                + " repathCount=" + movementController.getRepathCount()
+                + " retargetCooldown=" + movementController.getRetargetCooldown()
+                + " terrain=" + describeTerrain(player, target));
+        AllianceBotsPlugin.getInstance().getLogger().info("debug-diagnosis " + bot.getNPC().getName()
+                + " build=" + AllianceBotsPlugin.BUILD_REVISION
+                + " diagnosis=" + diagnoseMovement(player, target, strategy)
+                + " exactLocation=" + describeExactLocation(player.getLocation())
+                + " blockFraction=" + describeBlockFraction(player.getLocation())
+                + " supportMap=" + describeSupportMap(player)
+                + " supportDirection=" + describeVector(getSupportCentroidDirection(player))
+                + " verticalColumn=" + describeVerticalColumn(player.getLocation())
+                + " detourScan=" + describeDetourScan(player, target)
+                + " neighborScan=" + describeNeighborScan(player, target));
+    }
+
+    private String describePath(PathStrategy strategy, Location current) {
+        if (strategy == null) {
+            return "none";
+        }
+        try {
+            Iterable<Vector> path = strategy.getPath();
+            if (path == null) {
+                return "none";
+            }
+            List<Vector> nodes = new ArrayList<Vector>();
+            for (Vector node : path) {
+                if (node == null) {
+                    continue;
+                }
+                nodes.add(node.clone());
+                if (nodes.size() >= 256) {
+                    break;
+                }
+            }
+            if (nodes.isEmpty()) {
+                return "empty";
+            }
+            int nearest = 0;
+            double nearestDistance = Double.MAX_VALUE;
+            Vector currentVector = current == null ? null : current.toVector();
+            if (currentVector != null) {
+                for (int index = 0; index < nodes.size(); index++) {
+                    double distance = nodes.get(index).distanceSquared(currentVector);
+                    if (distance < nearestDistance) {
+                        nearestDistance = distance;
+                        nearest = index;
+                    }
+                }
+            }
+            StringBuilder nearby = new StringBuilder();
+            int lastNearby = Math.min(nodes.size(), nearest + 4);
+            for (int index = nearest; index < lastNearby; index++) {
+                if (nearby.length() > 0) {
+                    nearby.append('|');
+                }
+                nearby.append(index).append(':').append(describeVector(nodes.get(index)));
+            }
+            return nodes.size() + "[nearest=" + nearest
+                    + ",nodes=" + nearby
+                    + ",end=" + describeVector(nodes.get(nodes.size() - 1)) + "]";
+        } catch (RuntimeException exception) {
+            return "error:" + exception.getClass().getSimpleName();
+        }
+    }
+
+    private String describeTerrain(Player player, Player target) {
+        if (player == null || target == null) {
+            return "unknown";
+        }
+        Location location = player.getLocation();
+        Block feet = location.getBlock();
+        Block ground = feet.getRelative(0, -1, 0);
+        Vector toward = horizontalDirection(location, target.getLocation());
+        Block front = toward == null ? feet : location.clone().add(toward.multiply(0.75D)).getBlock();
+        return "feet:" + feet.getType()
+                + ",ground:" + ground.getType()
+                + ",front:" + front.getType()
+                + ",rawOnGround:" + player.isOnGround()
+                + ",supportSamples:" + getSupportSampleCount(player)
+                + ",stableSupport:" + hasStableSupport(player)
+                + ",unsafeDirect:" + requiresSafeRoute(player, target);
+    }
+
+    private String diagnoseMovement(Player player, Player target, PathStrategy strategy) {
+        if (player == null || target == null) {
+            return "NO_PLAYER_OR_TARGET";
+        }
+        StringBuilder diagnosis = new StringBuilder();
+        int supportSamples = getSupportSampleCount(player);
+        boolean stableSupport = hasStableSupport(player);
+        if (!player.isOnGround() && !stableSupport && supportSamples > 0) {
+            appendDiagnosis(diagnosis, "EDGE_CLING");
+        }
+        if (!player.isOnGround() && supportSamples == 0
+                && Math.abs(player.getVelocity().getY()) < 0.02D) {
+            appendDiagnosis(diagnosis, "AIRBORNE_ZERO_Y_NO_SUPPORT");
+        }
+        double horizontal = horizontalDistance(player.getLocation(), target.getLocation());
+        double yDelta = target.getLocation().getY() - player.getLocation().getY();
+        if ("empty-path-safe-hold".equals(movementDecision)) {
+            appendDiagnosis(diagnosis, Math.abs(horizontal) < 0.75D && Math.abs(yDelta) > 1.35D
+                    ? "VERTICAL_TARGET_EMPTY_PATH" : "EMPTY_PATH_NO_SAFE_DETOUR");
+        }
+        if (strategy == null && movementController.isUsingPathfinder()) {
+            appendDiagnosis(diagnosis, "PATH_REQUEST_WITHOUT_STRATEGY");
+        } else if (strategy != null && !hasPathNodes(strategy)) {
+            appendDiagnosis(diagnosis, "PATH_STRATEGY_EMPTY");
+        }
+        if (isActivelyFalling(player)) {
+            appendDiagnosis(diagnosis, "ACTIVE_FALL");
+        }
+        if (stuckDetector.getNoProgressTicks() > 0) {
+            appendDiagnosis(diagnosis, "NO_TARGET_PROGRESS_" + stuckDetector.getNoProgressTicks());
+        }
+        return diagnosis.length() == 0 ? "OK" : diagnosis.toString();
+    }
+
+    private void appendDiagnosis(StringBuilder diagnosis, String value) {
+        if (diagnosis.length() > 0) {
+            diagnosis.append('+');
+        }
+        diagnosis.append(value);
+    }
+
+    private boolean hasPathNodes(PathStrategy strategy) {
+        if (strategy == null) {
+            return false;
+        }
+        try {
+            Iterable<Vector> path = strategy.getPath();
+            if (path == null) {
+                return false;
+            }
+            for (Vector node : path) {
+                if (node != null) {
+                    return true;
+                }
+            }
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+        return false;
+    }
+
+    private String describeExactLocation(Location location) {
+        if (location == null) {
+            return "none";
+        }
+        return String.format(java.util.Locale.US, "%.3f,%.3f,%.3f",
+                location.getX(), location.getY(), location.getZ());
+    }
+
+    private String describeBlockFraction(Location location) {
+        if (location == null) {
+            return "none";
+        }
+        return String.format(java.util.Locale.US, "%.3f,%.3f,%.3f",
+                location.getX() - Math.floor(location.getX()),
+                location.getY() - Math.floor(location.getY()),
+                location.getZ() - Math.floor(location.getZ()));
+    }
+
+    private String describeSupportMap(Player player) {
+        if (player == null) {
+            return "none";
+        }
+        StringBuilder map = new StringBuilder();
+        double[] offsets = new double[] {-0.28D, 0.0D, 0.28D};
+        for (double z : offsets) {
+            if (map.length() > 0) {
+                map.append('/');
+            }
+            for (double x : offsets) {
+                Location sample = player.getLocation().clone().add(x, -0.08D, z);
+                if (isValidSupportSample(player, sample)) {
+                    map.append('S');
+                } else if (isSupportBlock(sample.getBlock().getType())) {
+                    map.append('W');
+                } else {
+                    map.append('.');
+                }
+            }
+        }
+        return map.toString();
+    }
+
+    private Vector getSupportCentroidDirection(Player player) {
+        if (player == null) {
+            return null;
+        }
+        double sumX = 0.0D;
+        double sumZ = 0.0D;
+        int samples = 0;
+        double[] offsets = new double[] {-0.28D, 0.0D, 0.28D};
+        for (double x : offsets) {
+            for (double z : offsets) {
+                Location sample = player.getLocation().clone().add(x, -0.08D, z);
+                if (!isValidSupportSample(player, sample)) {
+                    continue;
+                }
+                Block block = sample.getBlock();
+                sumX += block.getX() + 0.5D;
+                sumZ += block.getZ() + 0.5D;
+                samples++;
+            }
+        }
+        if (samples <= 0) {
+            return null;
+        }
+        Vector direction = new Vector(sumX / samples - player.getLocation().getX(), 0.0D,
+                sumZ / samples - player.getLocation().getZ());
+        return direction.lengthSquared() < 0.0001D ? null : direction.normalize();
+    }
+
+    private String describeVerticalColumn(Location location) {
+        if (location == null || location.getWorld() == null) {
+            return "none";
+        }
+        StringBuilder column = new StringBuilder();
+        Block center = location.getBlock();
+        for (int y = 2; y >= -3; y--) {
+            if (column.length() > 0) {
+                column.append('|');
+            }
+            column.append(y >= 0 ? "+" : "").append(y).append(':')
+                    .append(center.getRelative(0, y, 0).getType());
+        }
+        return column.toString();
+    }
+
+    private String describeDetourScan(Player player, Player target) {
+        if (player == null || target == null) {
+            return "none";
+        }
+        Vector forward = horizontalDirection(player.getLocation(), target.getLocation());
+        if (forward == null) {
+            return "no-horizontal-target";
+        }
+        AllianceBotsPlugin plugin = AllianceBotsPlugin.getInstance();
+        double preview = plugin == null ? 1.05D : Math.max(0.70D, plugin.getConfig()
+                .getDouble("fight.navigation.safety.edge-detour-distance", 1.05D));
+        int safe = 0;
+        int blocked = 0;
+        int noLanding = 0;
+        int weakFootprint = 0;
+        int corridorRejected = 0;
+        for (int index = 0; index < 16; index++) {
+            double angle = Math.PI * 2.0D * index / 16.0D;
+            double cos = Math.cos(angle);
+            double sin = Math.sin(angle);
+            Vector candidate = new Vector(
+                    forward.getX() * cos - forward.getZ() * sin,
+                    0.0D,
+                    forward.getX() * sin + forward.getZ() * cos).normalize();
+            if (hasSafeDetourPath(player, candidate)) {
+                safe++;
+                continue;
+            }
+            Location endpoint = player.getLocation().clone().add(candidate.multiply(preview));
+            Block feet = endpoint.getBlock();
+            if (isPathBlockingMaterial(feet.getType())
+                    || isPathBlockingMaterial(feet.getRelative(0, 1, 0).getType())) {
+                blocked++;
+            } else if (findSafeLandingDrop(endpoint, getControlledDropBlocks(), false) < 0) {
+                noLanding++;
+            } else if (findSafeLandingDrop(endpoint, getControlledDropBlocks(), true) < 0) {
+                weakFootprint++;
+            } else {
+                corridorRejected++;
+            }
+        }
+        return "safe:" + safe + ",blocked:" + blocked + ",noLanding:" + noLanding
+                + ",weakFootprint:" + weakFootprint + ",corridorRejected:" + corridorRejected;
+    }
+
+    private String describeNeighborScan(Player player, Player target) {
+        LocalStepCandidate candidate = findBestLocalStep(player, target);
+        if (candidate == null) {
+            return "none";
+        }
+        return "recenterNeeded:" + needsLocalRecentering(player)
+                + ",best:" + describeLocation(candidate.location)
+                + ",score:" + String.format(java.util.Locale.US, "%.2f", candidate.score)
+                + ",drop:" + candidate.drop
+                + ",recent:" + recentLocalStepBlocks.contains(blockKey(candidate.location));
+    }
+
+    private boolean startLocalStep(Player player, Player target, String reason) {
+        if (player == null || target == null || localStepDestination != null) {
+            return false;
+        }
+        LocalStepCandidate candidate = findBestLocalStep(player, target);
+        if (candidate == null) {
+            return false;
+        }
+        localStepDestination = candidate.location.clone();
+        localStepTicks = Math.max(8, AllianceBotsPlugin.getInstance().getConfig()
+                .getInt("fight.navigation.navigator.local-step-timeout-ticks", 24));
+        localStepReason = reason == null ? "local-step" : reason;
+        rememberLocalStep(player.getLocation());
+        if (candidate.drop > 0) {
+            controlledLandingLocation = candidate.location.clone();
+            controlledLandingDrop = candidate.drop;
+            controlledLandingTicks = Math.max(controlledLandingTicks, 12);
+        }
+        return continueLocalStep(player);
+    }
+
+    private boolean continueLocalStep(Player player) {
+        if (player == null || localStepDestination == null || localStepTicks <= 0
+                || localStepDestination.getWorld() == null
+                || !localStepDestination.getWorld().equals(player.getWorld())) {
+            return false;
+        }
+        boolean stepable = isStepableLandingTerrain(localStepDestination);
+        if (!isSafeLandingLocation(localStepDestination)
+                || (!stepable && !hasStableLandingFootprint(localStepDestination))) {
+            clearLocalStep("destination-invalid");
+            return false;
+        }
+        Vector direction = localStepDestination.toVector().subtract(player.getLocation().toVector());
+        direction.setY(0.0D);
+        if (direction.lengthSquared() <= 0.04D) {
+            rememberLocalStep(localStepDestination);
+            dampUnsafeHorizontalVelocity(player);
+            clearLocalStep("reached");
+            movementDecision = "local-step-complete";
+            return false;
+        }
+        double speed = AllianceBotsPlugin.getInstance().getConfig()
+                .getDouble("fight.navigation.navigator.local-step-speed", 0.16D);
+        movementController.applyManual(player, new MovementIntent(direction, speed, true, false, false,
+                MovementPriority.CHASE));
+        movementDecision = "empty-path-local-step-active";
+        return true;
+    }
+
+    private LocalStepCandidate findBestLocalStep(Player player, Player target) {
+        if (player == null || target == null || !player.getWorld().equals(target.getWorld())) {
+            return null;
+        }
+        Location origin = player.getLocation();
+        double currentTargetDistance = horizontalDistance(origin, target.getLocation());
+        boolean recenterNeeded = needsLocalRecentering(player);
+        LocalStepCandidate best = null;
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                boolean recenter = dx == 0 && dz == 0;
+                if (recenter && !recenterNeeded) {
+                    continue;
+                }
+                Location candidate = new Location(player.getWorld(),
+                        origin.getBlockX() + dx + 0.5D,
+                        origin.getY(),
+                        origin.getBlockZ() + dz + 0.5D);
+                if (recenter && horizontalDistance(origin, candidate) <= 0.20D) {
+                    continue;
+                }
+                boolean stepable = isStepableLandingTerrain(candidate);
+                int drop = findSafeLandingDrop(candidate, getControlledDropBlocks(), !stepable);
+                if (drop < 0) {
+                    continue;
+                }
+                Location landing = drop == 0 ? candidate : candidate.clone().subtract(0.0D, drop, 0.0D);
+                if (!hasSafeLocalStepCorridor(player, landing)) {
+                    continue;
+                }
+                if (dx != 0 && dz != 0 && !hasConnectedDiagonalStep(player, dx, dz)) {
+                    continue;
+                }
+                double targetProgress = currentTargetDistance
+                        - horizontalDistance(landing, target.getLocation());
+                double score = targetProgress * 2.0D + (recenter ? 1.75D : 0.0D);
+                if (target.getLocation().getY() < origin.getY() - 0.5D) {
+                    score += drop * 0.60D;
+                } else {
+                    score -= drop * 0.30D;
+                }
+                if (!recenter && recentLocalStepBlocks.contains(blockKey(landing))) {
+                    score -= 2.50D;
+                }
+                if (dx == 0 || dz == 0) {
+                    score += 0.10D;
+                }
+                if (best == null || score > best.score) {
+                    best = new LocalStepCandidate(landing, drop, score);
+                }
+            }
+        }
+        return best;
+    }
+
+    private boolean needsLocalRecentering(Player player) {
+        if (player == null) {
+            return false;
+        }
+        return !hasStableSupport(player)
+                || getLandingSupportSamples(player.getLocation()) < getMinimumLandingSupportSamples();
+    }
+
+    private boolean hasSafeLocalStepCorridor(Player player, Location landing) {
+        Vector horizontal = landing.toVector().subtract(player.getLocation().toVector());
+        horizontal.setY(0.0D);
+        double distance = horizontal.length();
+        if (distance < 0.0001D) {
+            return true;
+        }
+        Vector direction = horizontal.normalize();
+        double[] samples = new double[] {distance * 0.25D, distance * 0.50D, distance * 0.75D};
+        for (double sampleDistance : samples) {
+            Location sample = player.getLocation().clone().add(direction.clone().multiply(sampleDistance));
+            if (findSafeLandingDrop(sample, getControlledDropBlocks(), false) < 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean hasConnectedDiagonalStep(Player player, int dx, int dz) {
+        Location origin = player.getLocation();
+        Location xStep = new Location(player.getWorld(), origin.getBlockX() + dx + 0.5D,
+                origin.getY(), origin.getBlockZ() + 0.5D);
+        Location zStep = new Location(player.getWorld(), origin.getBlockX() + 0.5D,
+                origin.getY(), origin.getBlockZ() + dz + 0.5D);
+        return findSafeLandingDrop(xStep, getControlledDropBlocks(), false) >= 0
+                || findSafeLandingDrop(zStep, getControlledDropBlocks(), false) >= 0;
+    }
+
+    private void rememberLocalStep(Location location) {
+        if (location == null) {
+            return;
+        }
+        String key = blockKey(location);
+        recentLocalStepBlocks.remove(key);
+        recentLocalStepBlocks.add(key);
+        int maximum = Math.max(4, AllianceBotsPlugin.getInstance().getConfig()
+                .getInt("fight.navigation.navigator.local-step-recent-memory", 16));
+        while (recentLocalStepBlocks.size() > maximum) {
+            recentLocalStepBlocks.remove(0);
+        }
+    }
+
+    private String blockKey(Location location) {
+        if (location == null || location.getWorld() == null) {
+            return "none";
+        }
+        return location.getWorld().getName() + ':' + location.getBlockX() + ':'
+                + location.getBlockY() + ':' + location.getBlockZ();
+    }
+
+    private void clearLocalStep(String reason) {
+        localStepDestination = null;
+        localStepTicks = 0;
+        localStepReason = reason == null ? "none" : reason;
+    }
+
+    private boolean hasNavigatorPathNodes() {
+        if (bot.getNPC() == null || !bot.getNPC().isSpawned()) {
+            return false;
+        }
+        PathStrategy strategy = bot.getNPC().getNavigator().getPathStrategy();
+        if (strategy == null) {
+            return false;
+        }
+        try {
+            Iterable<Vector> path = strategy.getPath();
+            if (path == null) {
+                return false;
+            }
+            for (Vector node : path) {
+                if (node != null) {
+                    return true;
+                }
+            }
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+        return false;
+    }
+
+    private String describeLocation(Location location) {
+        if (location == null) {
+            return "none";
+        }
+        return String.format(java.util.Locale.US, "%.1f,%.1f,%.1f",
+                location.getX(), location.getY(), location.getZ());
+    }
+
+    private String describeVector(Vector vector) {
+        if (vector == null) {
+            return "none";
+        }
+        return String.format(java.util.Locale.US, "%.1f,%.1f,%.1f",
+                vector.getX(), vector.getY(), vector.getZ());
+    }
+
+    private String describeItem(ItemStack item) {
+        return item == null || item.getType() == Material.AIR || item.getAmount() <= 0
+                ? "AIR" : item.getType() + "x" + item.getAmount();
+    }
+
+    private boolean sameItem(ItemStack first, ItemStack second) {
+        boolean firstEmpty = first == null || first.getType() == Material.AIR || first.getAmount() <= 0;
+        boolean secondEmpty = second == null || second.getType() == Material.AIR || second.getAmount() <= 0;
+        if (firstEmpty || secondEmpty) {
+            return firstEmpty == secondEmpty;
+        }
+        return first.getType() == second.getType() && first.getAmount() == second.getAmount()
+                && first.getDurability() == second.getDurability();
+    }
+
     private void applyStrafe(Player target) {
         Entity entity = bot.getNPC().getEntity();
         if (entity == null || !AllianceBotsPlugin.getInstance().getConfig().getBoolean("fight.strafe.enabled", true)) {
             return;
         }
         if (entity instanceof Player && !((Player) entity).isOnGround()) {
+            return;
+        }
+        double maximumYDifference = AllianceBotsPlugin.getInstance().getConfig()
+                .getDouble("fight.strafe.maximum-target-y-difference", 0.75D);
+        if (Math.abs(target.getLocation().getY() - entity.getLocation().getY()) > maximumYDifference) {
             return;
         }
         if (strafeTicks-- <= 0) {
@@ -1115,21 +3043,123 @@ public final class FightBotController {
             return;
         }
         Vector side = new Vector(-toTarget.getZ(), 0.0, toTarget.getX()).normalize().multiply(strafeDirection);
-        Location next = entity.getLocation().clone().add(side.clone().multiply(0.6D));
-        if (!isSafeGround(next)) {
+        if (!(entity instanceof Player) || !hasSafeStrafePath((Player) entity, side)) {
             strafeDirection *= -1;
+            side.multiply(-1.0D);
+            if (!(entity instanceof Player) || !hasSafeStrafePath((Player) entity, side)) {
+                strafeTicks = 0;
+                dampUnsafeHorizontalVelocity(entity);
+                return;
+            }
+        }
+        double speed = Math.min(AllianceBotsPlugin.getInstance().getConfig()
+                .getDouble("fight.strafe.speed-multiplier", 0.11), 0.11D);
+        movementController.applyManual(entity, new MovementIntent(side, speed, true, false, false,
+                MovementPriority.COMBAT_MOVEMENT));
+    }
+
+    private boolean hasSafeStrafePath(Player player, Vector direction) {
+        if (player == null || direction == null || direction.lengthSquared() < 0.0001D) {
+            return false;
+        }
+        Vector normalized = direction.clone().normalize();
+        double[] samples = new double[] {0.35D, 0.70D, 1.05D};
+        for (double distance : samples) {
+            Location candidate = player.getLocation().clone().add(normalized.clone().multiply(distance));
+            Block feet = candidate.getBlock();
+            if (!isSafeGround(candidate) || isPathBlockingBlock(feet)
+                    || isPathBlockingBlock(feet.getRelative(0, 1, 0))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private void dampUnsafeHorizontalVelocity(Entity entity) {
+        if (entity == null) {
             return;
         }
-        double speed = Math.min(AllianceBotsPlugin.getInstance().getConfig().getDouble("fight.strafe.speed-multiplier", 0.11), 0.11D);
         Vector velocity = entity.getVelocity();
-        double y = velocity.getY();
-        Vector horizontal = new Vector(velocity.getX(), 0.0D, velocity.getZ()).multiply(0.62D).add(side.multiply(speed));
-        double max = Math.min(AllianceBotsPlugin.getInstance().getConfig().getDouble("fight.strafe.max-horizontal-speed", 0.36), 0.36D);
-        if (horizontal.lengthSquared() > max * max) {
-            horizontal.normalize().multiply(max);
+        velocity.setX(velocity.getX() * 0.20D);
+        velocity.setZ(velocity.getZ() * 0.20D);
+        entity.setVelocity(velocity);
+    }
+
+    private boolean applyAirborneEdgeSafety(Player player) {
+        AllianceBotsPlugin plugin = AllianceBotsPlugin.getInstance();
+        if (player == null || plugin == null
+                || !plugin.getConfig().getBoolean("fight.navigation.safety.airborne-recovery-enabled", true)) {
+            return false;
         }
-        horizontal.setY(y);
-        entity.setVelocity(horizontal);
+        if (applyEdgeClingRecovery(player)) {
+            return true;
+        }
+        if ("safe-stepable".equals(fallOriginPathSafety)) {
+            return false;
+        }
+        if (controlledLandingLocation != null && controlledLandingTicks > 0
+                && controlledLandingLocation.getWorld().equals(player.getWorld())
+                && player.getLocation().getY() >= controlledLandingLocation.getY() - 0.35D) {
+            double speed = plugin.getConfig()
+                    .getDouble("fight.navigation.safety.controlled-descent-air-speed", 0.14D);
+            steerAirborneHorizontally(player, controlledLandingLocation, speed);
+            movementDecision = "airborne-controlled-descent";
+            return true;
+        }
+        int recoveryTicks = Math.max(1, plugin.getConfig()
+                .getInt("fight.navigation.safety.airborne-recovery-ticks", 8));
+        double maximumRecoveryDrop = Math.max(0.25D, plugin.getConfig()
+                .getDouble("fight.navigation.safety.airborne-recovery-maximum-drop", 1.25D));
+        if (lastStableGroundLocation == null || lastStableGroundTick < 0L
+                || currentTick - lastStableGroundTick > recoveryTicks
+                || !lastStableGroundLocation.getWorld().equals(player.getWorld())
+                || lastStableGroundLocation.getY() - player.getLocation().getY() > maximumRecoveryDrop
+                || horizontalDistance(lastStableGroundLocation, player.getLocation()) > 1.75D) {
+            return false;
+        }
+        double speed = plugin.getConfig()
+                .getDouble("fight.navigation.safety.airborne-recovery-speed", 0.16D);
+        steerAirborneHorizontally(player, lastStableGroundLocation, speed);
+        movementDecision = "airborne-edge-recovery";
+        return true;
+    }
+
+    private boolean applyEdgeClingRecovery(Player player) {
+        AllianceBotsPlugin plugin = AllianceBotsPlugin.getInstance();
+        if (player == null || plugin == null || player.isOnGround() || hasStableSupport(player)
+                || !plugin.getConfig().getBoolean(
+                        "fight.navigation.safety.edge-cling-recovery-enabled", true)) {
+            return false;
+        }
+        int supportSamples = getSupportSampleCount(player);
+        if (supportSamples <= 0 || supportSamples >= 5) {
+            return false;
+        }
+        Vector direction = getSupportCentroidDirection(player);
+        if (direction == null || direction.lengthSquared() < 0.0001D) {
+            return false;
+        }
+        double speed = plugin.getConfig()
+                .getDouble("fight.navigation.safety.edge-cling-recovery-speed", 0.12D);
+        movementController.applyManual(player, new MovementIntent(direction, speed, true, false, false,
+                MovementPriority.PARKOUR));
+        movementDecision = "edge-cling-recovery";
+        lastActionFailure = "edge-cling";
+        return true;
+    }
+
+    private void steerAirborneHorizontally(Player player, Location destination, double speed) {
+        Vector direction = destination.toVector().subtract(player.getLocation().toVector());
+        direction.setY(0.0D);
+        if (direction.lengthSquared() < 0.01D) {
+            Vector velocity = player.getVelocity();
+            velocity.setX(velocity.getX() * 0.35D);
+            velocity.setZ(velocity.getZ() * 0.35D);
+            player.setVelocity(velocity);
+            return;
+        }
+        movementController.applyManual(player, new MovementIntent(direction, speed, true, false, false,
+                MovementPriority.PARKOUR));
     }
 
     private void maybeJump(Entity entity, Player target, double distance) {
@@ -1137,21 +3167,518 @@ public final class FightBotController {
             return;
         }
         Player player = (Player) entity;
-        if (jumpCooldown > 0) {
-            jumpCooldown--;
+        if (!player.isOnGround()) {
             return;
         }
-        if (!player.isOnGround()) {
+        if (tryObstacleJump(player, target)) {
+            return;
+        }
+        if (jumpCooldown > 0) {
             return;
         }
         double chance = AllianceBotsPlugin.getInstance().getConfig().getDouble("fight.jump.combat-jump-chance", 0.04);
         boolean obstacle = hasOneBlockObstacle(entity, target);
-        if (obstacle || (distance <= bot.getSettings().getSwingRange() && random.nextDouble() < chance)) {
+        boolean safeCombatJump = distance <= bot.getSettings().getSwingRange()
+                && random.nextDouble() < chance
+                && hasSafeLandingAhead(player, target, 1);
+        if ((obstacle && hasSafeLandingAhead(player, target, 1)) || safeCombatJump) {
             Vector velocity = entity.getVelocity();
             velocity.setY(0.42D);
+            if (obstacle) {
+                Vector direction = target.getLocation().toVector().subtract(entity.getLocation().toVector());
+                lockMovement(direction, AllianceBotsPlugin.getInstance().getConfig()
+                        .getInt("fight.navigation.obstacle-jump.landing-timeout-ticks", 20));
+            }
             entity.setVelocity(velocity);
             jumpCooldown = AllianceBotsPlugin.getInstance().getConfig().getInt("fight.jump.cooldown-ticks", 12);
         }
+    }
+
+    private boolean tryObstacleJump(Player player, Player target) {
+        AllianceBotsPlugin plugin = AllianceBotsPlugin.getInstance();
+        if (player == null || target == null || plugin == null
+                || !plugin.getConfig().getBoolean("fight.navigation.obstacle-jump.enabled", true)
+                || !player.getWorld().equals(target.getWorld())) {
+            return false;
+        }
+        Vector direction = horizontalDirection(player.getLocation(), target.getLocation());
+        if (direction == null) {
+            return false;
+        }
+        Block obstacle = player.getLocation().clone().add(direction.clone().multiply(0.75D)).getBlock();
+        if (!isPathBlockingMaterial(obstacle.getType()) || isStepableMaterial(obstacle.getType())) {
+            return false;
+        }
+        Block landingFeet = obstacle.getRelative(0, 1, 0);
+        Block landingHead = obstacle.getRelative(0, 2, 0);
+        if (landingFeet.getType().isSolid() || landingHead.getType().isSolid()) {
+            return false;
+        }
+
+        Vector velocity = player.getVelocity();
+        double horizontalSpeed = plugin.getConfig()
+                .getDouble("fight.navigation.obstacle-jump.horizontal-speed", 0.32D);
+        Vector horizontal = direction.clone().normalize().multiply(horizontalSpeed);
+        velocity.setX(horizontal.getX());
+        velocity.setZ(horizontal.getZ());
+        velocity.setY(Math.max(velocity.getY(), plugin.getConfig()
+                .getDouble("fight.navigation.obstacle-jump.jump-velocity", 0.42D)));
+        player.setVelocity(velocity);
+
+        int airTicks = Math.min(8, Math.max(2, plugin.getConfig()
+                .getInt("fight.navigation.obstacle-jump.landing-timeout-ticks", 8)));
+        lockMovement(direction, airTicks);
+        jumpCooldown = Math.max(1, plugin.getConfig().getInt("fight.jump.cooldown-ticks", 12));
+        movementDecision = "obstacle-jump";
+        return true;
+    }
+
+    private boolean tryPathObstacleJump(Player player) {
+        AllianceBotsPlugin plugin = AllianceBotsPlugin.getInstance();
+        if (player == null || plugin == null || jumpCooldown > 0 || !isGrounded(player)
+                || !plugin.getConfig().getBoolean("fight.navigation.obstacle-jump.enabled", true)) {
+            return false;
+        }
+        Vector direction = getNavigatorPathDirection(player);
+        if (direction == null) {
+            pathJumpAssist = "no-forward-node";
+            return false;
+        }
+        double checkDistance = plugin.getConfig()
+                .getDouble("fight.navigation.obstacle-jump.path-check-distance", 0.75D);
+        Block obstacle = player.getLocation().clone()
+                .add(direction.clone().normalize().multiply(checkDistance)).getBlock();
+        if (!isPathBlockingMaterial(obstacle.getType()) || isStepableMaterial(obstacle.getType())) {
+            pathJumpAssist = "clear:" + obstacle.getType();
+            return false;
+        }
+        Block landingFeet = obstacle.getRelative(0, 1, 0);
+        Block landingHead = obstacle.getRelative(0, 2, 0);
+        if (isPathBlockingMaterial(landingFeet.getType()) || isPathBlockingMaterial(landingHead.getType())) {
+            pathJumpAssist = "blocked-above:" + landingFeet.getType() + "/" + landingHead.getType();
+            return false;
+        }
+
+        Vector velocity = player.getVelocity();
+        double horizontalSpeed = plugin.getConfig()
+                .getDouble("fight.navigation.obstacle-jump.horizontal-speed", 0.32D);
+        Vector horizontal = direction.clone().normalize().multiply(horizontalSpeed);
+        velocity.setX(horizontal.getX());
+        velocity.setZ(horizontal.getZ());
+        velocity.setY(Math.max(velocity.getY(), plugin.getConfig()
+                .getDouble("fight.navigation.obstacle-jump.jump-velocity", 0.42D)));
+        player.setVelocity(velocity);
+        jumpCooldown = Math.max(1, plugin.getConfig().getInt("fight.jump.cooldown-ticks", 12));
+        pathJumpCount++;
+        pathJumpAssist = "jump:" + obstacle.getType() + "@"
+                + obstacle.getX() + "," + obstacle.getY() + "," + obstacle.getZ();
+        movementDecision = "path-obstacle-jump";
+        return true;
+    }
+
+    private Vector getNavigatorPathDirection(Player player) {
+        if (player == null || bot.getNPC() == null || !bot.getNPC().isSpawned()) {
+            return null;
+        }
+        PathStrategy strategy = bot.getNPC().getNavigator().getPathStrategy();
+        if (strategy == null) {
+            return null;
+        }
+        try {
+            Iterable<Vector> path = strategy.getPath();
+            if (path == null) {
+                return null;
+            }
+            List<Vector> nodes = new ArrayList<Vector>();
+            for (Vector node : path) {
+                if (node != null) {
+                    nodes.add(node.clone());
+                }
+                if (nodes.size() >= 256) {
+                    break;
+                }
+            }
+            if (nodes.isEmpty()) {
+                return null;
+            }
+            Vector current = player.getLocation().toVector();
+            int nearest = 0;
+            double nearestDistance = Double.MAX_VALUE;
+            for (int index = 0; index < nodes.size(); index++) {
+                double distance = nodes.get(index).distanceSquared(current);
+                if (distance < nearestDistance) {
+                    nearestDistance = distance;
+                    nearest = index;
+                }
+            }
+            int candidate = nearest;
+            Vector direction = nodes.get(candidate).clone().subtract(current);
+            direction.setY(0.0D);
+            if (direction.lengthSquared() < 0.36D && candidate + 1 < nodes.size()) {
+                candidate++;
+                direction = nodes.get(candidate).clone().subtract(current);
+                direction.setY(0.0D);
+            }
+            if (direction.lengthSquared() < 0.0001D) {
+                return null;
+            }
+            return direction.normalize();
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    private boolean requiresSafeRoute(Player player, Player target) {
+        AllianceBotsPlugin plugin = AllianceBotsPlugin.getInstance();
+        if (player == null || target == null || plugin == null
+                || !plugin.getConfig().getBoolean("fight.navigation.safety.avoid-unsafe-forward-path", true)
+                || !player.isOnGround() || !player.getWorld().equals(target.getWorld())) {
+            return false;
+        }
+        Vector direction = horizontalDirection(player.getLocation(), target.getLocation());
+        if (direction == null) {
+            return false;
+        }
+        double forwardDistance = plugin.getConfig()
+                .getDouble("fight.navigation.safety.forward-check-distance", 1.05D);
+        Location next = player.getLocation().clone().add(direction.multiply(forwardDistance));
+        Block feet = next.getBlock();
+        Block head = feet.getRelative(0, 1, 0);
+        Block ground = feet.getRelative(0, -1, 0);
+        // A wall is an obstacle to route around or mine, not a reason to freeze at the edge.
+        if (isPathBlockingBlock(feet) || isPathBlockingBlock(head) || isSupportBlock(ground.getType())) {
+            return false;
+        }
+        int maxSafeDrop = Math.max(0, plugin.getConfig()
+                .getInt("fight.navigation.safety.maximum-safe-drop-blocks", 3));
+        if (hasSafeDropLanding(next, maxSafeDrop)) {
+            return false;
+        }
+        return true;
+    }
+
+    private boolean tryEdgeDetour(Player player, Player target) {
+        AllianceBotsPlugin plugin = AllianceBotsPlugin.getInstance();
+        if (player == null || target == null || plugin == null
+                || !plugin.getConfig().getBoolean("fight.navigation.safety.edge-detour-enabled", true)) {
+            return false;
+        }
+        Vector forward = horizontalDirection(player.getLocation(), target.getLocation());
+        if (forward == null) {
+            return false;
+        }
+        Vector best = null;
+        if (edgeDetourTicks > 0 && edgeDetourDirection != null
+                && hasSafeDetourPath(player, edgeDetourDirection)) {
+            best = edgeDetourDirection.clone();
+        } else {
+            double bestScore = -Double.MAX_VALUE;
+            int directionSamples = 16;
+            double preview = Math.max(0.70D, plugin.getConfig()
+                    .getDouble("fight.navigation.safety.edge-detour-distance", 1.05D));
+            int maximumDrop = getControlledDropBlocks();
+            for (int index = 0; index < directionSamples; index++) {
+                double angle = Math.PI * 2.0D * index / directionSamples;
+                double cos = Math.cos(angle);
+                double sin = Math.sin(angle);
+                Vector candidate = new Vector(
+                        forward.getX() * cos - forward.getZ() * sin,
+                        0.0D,
+                        forward.getX() * sin + forward.getZ() * cos).normalize();
+                if (!hasSafeDetourPath(player, candidate)) {
+                    continue;
+                }
+                int landingDrop = findSafeLandingDrop(player.getLocation().clone()
+                        .add(candidate.clone().multiply(preview)), maximumDrop);
+                double continuity = lastEdgeDetourDirection == null ? 0.0D
+                        : candidate.dot(lastEdgeDetourDirection);
+                double descentPreference = target.getLocation().getY() < player.getLocation().getY() - 0.5D
+                        ? Math.max(0, landingDrop) * 0.20D : -Math.max(0, landingDrop) * 0.20D;
+                double score = candidate.dot(forward) * 2.0D + continuity * 0.45D + descentPreference;
+                if (score > bestScore) {
+                    bestScore = score;
+                    best = candidate.clone();
+                }
+            }
+        }
+        if (best == null) {
+            return false;
+        }
+        double speed = plugin.getConfig().getDouble("fight.navigation.safety.edge-avoid-speed", 0.18D);
+        prepareControlledLanding(player.getLocation().clone().add(best.clone().multiply(Math.max(0.70D,
+                plugin.getConfig().getDouble("fight.navigation.safety.edge-detour-distance", 1.05D)))),
+                getControlledDropBlocks());
+        movementController.applyManual(player, new MovementIntent(best, speed, true, false, false,
+                MovementPriority.CHASE));
+        edgeDetourDirection = best.clone();
+        lastEdgeDetourDirection = best.clone();
+        edgeDetourTicks = Math.max(edgeDetourTicks, Math.max(2, plugin.getConfig()
+                .getInt("fight.navigation.safety.edge-detour-hold-ticks", 6)));
+        return true;
+    }
+
+    private boolean continueEdgeDetour(Player player) {
+        if (player == null || edgeDetourTicks <= 0 || edgeDetourDirection == null) {
+            return false;
+        }
+        if (!hasSafeDetourPath(player, edgeDetourDirection)) {
+            edgeDetourTicks = 0;
+            edgeDetourDirection = null;
+            return false;
+        }
+        AllianceBotsPlugin plugin = AllianceBotsPlugin.getInstance();
+        double speed = plugin == null ? 0.18D : plugin.getConfig()
+                .getDouble("fight.navigation.safety.edge-avoid-speed", 0.18D);
+        movementController.applyManual(player, new MovementIntent(edgeDetourDirection, speed, true, false, false,
+                MovementPriority.CHASE));
+        movementDecision = "edge-detour-active";
+        return true;
+    }
+
+    private boolean hasSafeDetourPath(Player player, Vector direction) {
+        if (player == null || direction == null || direction.lengthSquared() < 0.0001D) {
+            return false;
+        }
+        AllianceBotsPlugin plugin = AllianceBotsPlugin.getInstance();
+        double preview = plugin == null ? 1.05D : Math.max(0.70D, plugin.getConfig()
+                .getDouble("fight.navigation.safety.edge-detour-distance", 1.05D));
+        Vector normalized = direction.clone().normalize();
+        double[] samples = new double[] {preview * 0.35D, preview * 0.70D, preview};
+        boolean reachedSupport = hasStableSupport(player);
+        int maximumDrop = getControlledDropBlocks();
+        for (int index = 0; index < samples.length; index++) {
+            double distance = samples[index];
+            Location candidate = player.getLocation().clone().add(normalized.clone().multiply(distance));
+            Block feet = candidate.getBlock();
+            Block head = feet.getRelative(0, 1, 0);
+            if (isPathBlockingMaterial(feet.getType()) || isPathBlockingMaterial(head.getType())) {
+                return false;
+            }
+            boolean finalSample = index == samples.length - 1;
+            boolean supported = findSafeLandingDrop(candidate, maximumDrop, finalSample) >= 0;
+            if (reachedSupport && !supported) {
+                return false;
+            }
+            if (supported) {
+                reachedSupport = true;
+            }
+            if (index == samples.length - 1 && !supported) {
+                return false;
+            }
+        }
+        return reachedSupport;
+    }
+
+    private boolean hasSafePathStep(Player player, Vector direction, boolean stepablePath) {
+        if (player == null || direction == null || direction.lengthSquared() < 0.0001D) {
+            return false;
+        }
+        AllianceBotsPlugin plugin = AllianceBotsPlugin.getInstance();
+        double preview = plugin == null ? 0.90D : Math.max(0.60D, plugin.getConfig()
+                .getDouble("fight.navigation.safety.path-step-check-distance", 0.90D));
+        Vector normalized = direction.clone().normalize();
+        double[] samples = new double[] {preview * 0.35D, preview * 0.70D, preview};
+        for (int index = 0; index < samples.length; index++) {
+            double distance = samples[index];
+            Location candidate = player.getLocation().clone().add(normalized.clone().multiply(distance));
+            boolean requireStableFootprint = index == samples.length - 1 && !stepablePath;
+            if (findSafeLandingDrop(candidate, getControlledDropBlocks(), requireStableFootprint) < 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean hasStepableTerrainAlongPath(Player player, Vector direction) {
+        if (player == null || direction == null || direction.lengthSquared() < 0.0001D) {
+            return false;
+        }
+        AllianceBotsPlugin plugin = AllianceBotsPlugin.getInstance();
+        double preview = plugin == null ? 0.90D : Math.max(0.60D, plugin.getConfig()
+                .getDouble("fight.navigation.safety.path-step-check-distance", 0.90D));
+        Vector normalized = direction.clone().normalize();
+        double[] samples = new double[] {0.0D, preview * 0.50D, preview};
+        for (double distance : samples) {
+            Location sample = player.getLocation().clone().add(normalized.clone().multiply(distance));
+            if (isStepableLandingTerrain(sample)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private int getControlledDropBlocks() {
+        AllianceBotsPlugin plugin = AllianceBotsPlugin.getInstance();
+        return plugin == null ? 1 : Math.max(0, plugin.getConfig()
+                .getInt("fight.navigation.safety.maximum-controlled-drop-blocks", 1));
+    }
+
+    private int findSafeLandingDrop(Location location, int maximumDropBlocks) {
+        return findSafeLandingDrop(location, maximumDropBlocks, false);
+    }
+
+    private int findSafeLandingDrop(Location location, int maximumDropBlocks, boolean requireStableFootprint) {
+        if (location == null || location.getWorld() == null) {
+            return -1;
+        }
+        for (int drop = 0; drop <= Math.max(0, maximumDropBlocks); drop++) {
+            Location landing = drop == 0 ? location : location.clone().subtract(0.0D, drop, 0.0D);
+            if (isSafeLandingLocation(landing)
+                    && (!requireStableFootprint || hasStableLandingFootprint(landing))) {
+                return drop;
+            }
+        }
+        return -1;
+    }
+
+    private boolean hasStableLandingFootprint(Location landing) {
+        if (landing == null || !isSafeLandingLocation(landing)) {
+            return false;
+        }
+        return getLandingSupportSamples(landing) >= getMinimumLandingSupportSamples();
+    }
+
+    private int getMinimumLandingSupportSamples() {
+        AllianceBotsPlugin plugin = AllianceBotsPlugin.getInstance();
+        return plugin == null ? 7 : Math.max(1, Math.min(9, plugin.getConfig()
+                .getInt("fight.navigation.safety.minimum-landing-support-samples", 7)));
+    }
+
+    private int getLandingSupportSamples(Location landing) {
+        if (landing == null || landing.getWorld() == null) {
+            return 0;
+        }
+        int samples = 0;
+        double[] offsets = new double[] {-0.24D, 0.0D, 0.24D};
+        for (double x : offsets) {
+            for (double z : offsets) {
+                if (isSafeLandingLocation(landing.clone().add(x, 0.0D, z))) {
+                    samples++;
+                }
+            }
+        }
+        return samples;
+    }
+
+    private void prepareControlledPathLanding(Player player, Vector direction) {
+        if (player == null || direction == null || direction.lengthSquared() < 0.0001D) {
+            clearControlledLanding();
+            return;
+        }
+        AllianceBotsPlugin plugin = AllianceBotsPlugin.getInstance();
+        double preview = plugin == null ? 0.90D : Math.max(0.60D, plugin.getConfig()
+                .getDouble("fight.navigation.safety.path-step-check-distance", 0.90D));
+        prepareControlledLanding(player.getLocation().clone()
+                .add(direction.clone().normalize().multiply(preview)), getControlledDropBlocks());
+    }
+
+    private void prepareControlledLanding(Location candidate, int maximumDropBlocks) {
+        int drop = findSafeLandingDrop(candidate, maximumDropBlocks, true);
+        if (drop <= 0) {
+            clearControlledLanding();
+            return;
+        }
+        controlledLandingLocation = candidate.clone().subtract(0.0D, drop, 0.0D);
+        controlledLandingDrop = drop;
+        controlledLandingTicks = 12;
+    }
+
+    private void clearControlledLanding() {
+        controlledLandingLocation = null;
+        controlledLandingDrop = -1;
+        controlledLandingTicks = 0;
+    }
+
+    private int findGapLandingDistance(Player player, Vector direction, int maxGapBlocks) {
+        if (player == null || direction == null || direction.lengthSquared() < 0.0001D) {
+            return -1;
+        }
+        boolean gapStarted = false;
+        for (int distance = 1; distance <= maxGapBlocks + 1; distance++) {
+            Location candidate = player.getLocation().clone().add(direction.clone().multiply(distance));
+            if (isSafeLandingLocation(candidate)) {
+                return gapStarted ? distance : -1;
+            }
+            gapStarted = true;
+        }
+        return -1;
+    }
+
+    private boolean hasSafeLandingAhead(Player player, Player target, int blocksAhead) {
+        if (player == null || target == null || !player.getWorld().equals(target.getWorld())) {
+            return false;
+        }
+        Vector direction = horizontalDirection(player.getLocation(), target.getLocation());
+        if (direction == null) {
+            return false;
+        }
+        int distance = Math.max(1, blocksAhead);
+        return isSafeLandingLocation(player.getLocation().clone().add(direction.multiply(distance)));
+    }
+
+    private boolean isSafeLandingLocation(Location location) {
+        if (location == null || location.getWorld() == null) {
+            return false;
+        }
+        Block feet = location.getBlock();
+        Block head = feet.getRelative(0, 1, 0);
+        Block ground = feet.getRelative(0, -1, 0);
+        return isSupportBlock(ground.getType())
+                && !isPathBlockingMaterial(feet.getType())
+                && !isPathBlockingMaterial(head.getType());
+    }
+
+    private boolean hasSafeDropLanding(Location location, int maximumDropBlocks) {
+        if (location == null || maximumDropBlocks <= 0) {
+            return false;
+        }
+        for (int drop = 1; drop <= maximumDropBlocks; drop++) {
+            if (isSafeLandingLocation(location.clone().subtract(0.0D, drop, 0.0D))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isWallInDirection(Player player, Vector direction, double distance) {
+        if (player == null || direction == null || direction.lengthSquared() < 0.0001D) {
+            return false;
+        }
+        Vector horizontal = direction.clone();
+        horizontal.setY(0.0D);
+        if (horizontal.lengthSquared() < 0.0001D) {
+            return false;
+        }
+        Location front = player.getLocation().clone().add(horizontal.normalize().multiply(distance));
+        Block feet = front.getBlock();
+        Block body = feet.getRelative(0, 1, 0);
+        return isPathBlockingMaterial(feet.getType()) || isPathBlockingMaterial(body.getType());
+    }
+
+    private Vector horizontalDirection(Location from, Location to) {
+        if (from == null || to == null || from.getWorld() == null || !from.getWorld().equals(to.getWorld())) {
+            return null;
+        }
+        Vector direction = to.toVector().subtract(from.toVector());
+        direction.setY(0.0D);
+        if (direction.lengthSquared() < 0.0001D) {
+            return null;
+        }
+        return direction.normalize();
+    }
+
+    private void lockMovement(Vector direction, int ticks) {
+        if (direction == null) {
+            return;
+        }
+        direction = direction.clone();
+        direction.setY(0.0D);
+        if (direction.lengthSquared() < 0.0001D) {
+            return;
+        }
+        lockedMovementDirection = direction.normalize();
+        movementLockTicks = Math.max(movementLockTicks, Math.max(1, ticks));
+        stopNavigation();
     }
 
     private boolean hasOneBlockObstacle(Entity entity, Player target) {
@@ -1180,7 +3707,86 @@ public final class FightBotController {
         if (player.isOnGround()) {
             return true;
         }
-        return isSupportBlock(player.getLocation().clone().subtract(0.0D, 0.08D, 0.0D).getBlock().getType());
+        return hasStableSupport(player);
+    }
+
+    private boolean hasStableSupport(Player player) {
+        if (player == null) {
+            return false;
+        }
+        Location location = player.getLocation();
+        boolean centerSupport = isValidSupportSample(player,
+                location.clone().subtract(0.0D, 0.08D, 0.0D));
+        int supportSamples = getSupportSampleCount(player);
+        return centerSupport || supportSamples >= 5
+                || (player.isOnGround() && supportSamples >= 3 && hasStepableSupport(player));
+    }
+
+    private boolean hasStepableSupport(Player player) {
+        return player != null && isStepableLandingTerrain(player.getLocation());
+    }
+
+    private boolean isStepableLandingTerrain(Location location) {
+        if (location == null || location.getWorld() == null) {
+            return false;
+        }
+        Block feet = location.getBlock();
+        if (isStepableMaterial(feet.getType()) || isStepableMaterial(feet.getRelative(0, -1, 0).getType())) {
+            return true;
+        }
+        double[] offsets = new double[] {-0.24D, 0.0D, 0.24D};
+        for (double x : offsets) {
+            for (double z : offsets) {
+                Block sample = location.clone().add(x, -0.08D, z).getBlock();
+                if (isStepableMaterial(sample.getType())
+                        || isStepableMaterial(sample.getRelative(0, -1, 0).getType())) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private int getSupportSampleCount(Player player) {
+        if (player == null) {
+            return 0;
+        }
+        int supportSamples = 0;
+        double[] offsets = new double[] {-0.28D, 0.0D, 0.28D};
+        for (double x : offsets) {
+            for (double z : offsets) {
+                Location sample = player.getLocation().clone().add(x, -0.08D, z);
+                if (isValidSupportSample(player, sample)) {
+                    supportSamples++;
+                }
+            }
+        }
+        return supportSamples;
+    }
+
+    private boolean isValidSupportSample(Player player, Location sample) {
+        if (player == null || sample == null || sample.getWorld() == null) {
+            return false;
+        }
+        Block block = sample.getBlock();
+        if (!isSupportBlock(block.getType())) {
+            return false;
+        }
+        if (isStepableMaterial(block.getType())) {
+            return true;
+        }
+        // A full block only supports the player when its top is at or below
+        // the feet. Blocks intersecting the side of the bounding box are walls.
+        return block.getY() + 1.0D <= player.getLocation().getY() + 0.05D;
+    }
+
+    private boolean isActivelyFalling(Player player) {
+        if (player == null || isGrounded(player)) {
+            return false;
+        }
+        double cutoff = AllianceBotsPlugin.getInstance().getConfig()
+                .getDouble("fight.navigation.safety.falling-velocity-cutoff", -0.16D);
+        return player.getVelocity().getY() <= Math.min(-0.02D, cutoff);
     }
 
     private boolean isPathBlockingBlock(Block block) {
@@ -1207,9 +3813,19 @@ public final class FightBotController {
                 || name.equals("SNOW");
     }
 
-    private void stopNavigation() {
-        if (bot.getNPC() != null && bot.getNPC().isSpawned()) {
-            bot.getNPC().getNavigator().cancelNavigation();
+    private static final class LocalStepCandidate {
+        private final Location location;
+        private final int drop;
+        private final double score;
+
+        private LocalStepCandidate(Location location, int drop, double score) {
+            this.location = location;
+            this.drop = drop;
+            this.score = score;
         }
+    }
+
+    private void stopNavigation() {
+        movementController.stopNavigator();
     }
 }

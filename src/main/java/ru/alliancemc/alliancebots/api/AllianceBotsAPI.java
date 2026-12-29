@@ -7,7 +7,6 @@ import org.bukkit.World;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.Player;
 import ru.alliancemc.alliancebots.AllianceBotsPlugin;
-import ru.alliancemc.alliancebots.bot.BotMode;
 import ru.alliancemc.alliancebots.bot.ClipBotTrait;
 
 public final class AllianceBotsAPI {
@@ -15,7 +14,7 @@ public final class AllianceBotsAPI {
     }
 
     public static boolean isClipBot(NPC npc) {
-        return npc != null && npc.hasTrait(ClipBotTrait.class);
+        return npc != null && npc.hasTrait(ClipBotTrait.class) && !npc.getTrait(ClipBotTrait.class).isRetired();
     }
 
     public static boolean isBot(NPC npc) {
@@ -34,7 +33,7 @@ public final class AllianceBotsAPI {
     }
 
     public static ClipBotTrait getClipBot(NPC npc) {
-        if (npc == null || !npc.hasTrait(ClipBotTrait.class)) {
+        if (!isBot(npc)) {
             return null;
         }
         return npc.getTrait(ClipBotTrait.class);
@@ -42,11 +41,6 @@ public final class AllianceBotsAPI {
 
     public static ClipBotTrait getBot(NPC npc) {
         return getClipBot(npc);
-    }
-
-    public static BotMode getMode(NPC npc) {
-        ClipBotTrait bot = getBot(npc);
-        return bot == null ? null : bot.getMode();
     }
 
     public static boolean setTarget(NPC npc, Player target) {
@@ -64,7 +58,7 @@ public final class AllianceBotsAPI {
             return false;
         }
         bot.start();
-        return true;
+        return bot.isRunning();
     }
 
     public static boolean stop(NPC npc) {

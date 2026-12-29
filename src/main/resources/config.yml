@@ -1,9 +1,10 @@
+config-version: 24
+
 defaults:
   detect-range: 12.0
   swing-range: 4.0
   hit-range: 2.0
   movement-speed: 1.0
-  damage: 1.0
 
   cps:
     min: 8
@@ -16,7 +17,6 @@ defaults:
 
   attack:
     require-line-of-sight: true
-    max-angle: 45.0
     respect-no-damage-ticks: true
 
   knockback:
@@ -30,9 +30,6 @@ defaults:
 
   bot:
     sprint: true
-    invulnerable: true
-    stop-distance: 1.2
-    target-lost-timeout-ticks: 100
 
 fight:
   bot-vs-bot:
@@ -40,6 +37,8 @@ fight:
     spawn-exit-spread: 0.18
 
   ffa:
+    patrol: true
+    world-prefixes: [buildffa]
     use-buildffa-spawn: true
     follow-current-map-spawn: true
     teleport-on-map-rotation: true
@@ -61,28 +60,28 @@ fight:
     bot-death-message: "&a%victim% &fwas killed by &a%attacker%"
     bot-leave-message: "&7[&a-&7] &a%player% &7left"
   tab:
-    hide-from-player-list: false
     group: bot
-    force-player-list-entry: true
     world-scoped-player-list: true
     visibility-sync-interval-ticks: 40
     appearance-refresh-interval-ticks: 40
     force-scoreboard-fallback: true
     scoreboard-team-name: ab_bot
-    nametag-prefix: "&7"
-    nametag-suffix: "&7 [0]"
-    tablist-prefix: "&7"
-    tablist-suffix: "&7 [0]"
-    plain-player-list-suffix: " [0]"
-    fallback-scoreboard-prefix: "&7"
-    fallback-scoreboard-suffix: "&7 [0]"
-    ping:
-      min: 5
-      max: 40
+    nametag-prefix: "&7[bots] &f"
+    nametag-suffix: ""
+    fallback-scoreboard-prefix: "&7[bots] &f"
+    fallback-scoreboard-suffix: ""
     debug: false
   navigation:
+    # SilexSpigot EntityPlayer option: bots pass through other players/NPCs,
+    # but still collide with blocks and keep normal knockback.
+    disable-entity-collisions: true
+    # Citizens' default action teleports a stuck NPC to its path target.
+    # This is unsafe for moving player bots on FFA terrain.
+    disable-stuck-teleport: true
     use-pathfinder-for-platforms: true
+    prefer-pathfinder: false
     pathfinder-when-line-of-sight-blocked: true
+    pathfinder-after-stuck-ticks: 10
     chase-spawn-platform-targets: true
     platform-target-detect-range: 96.0
     platform-y-threshold: 1.35
@@ -90,10 +89,116 @@ fight:
     path-retarget-ticks: 6
     path-update-rate-ticks: 6
     stationary-ticks: 30
+    navigator:
+      target-refresh-ticks: 6
+      minimum-target-movement-for-refresh: 0.5
+      # A stable location lets Citizens finish a winding route instead of
+      # rebuilding an entity path while the target is above or behind a wall.
+      stable-location-targets: false
+      path-target-refresh-ticks: 20
+      minimum-path-target-movement-for-refresh: 1.5
+      path-node-distance-margin: 0.35
+      # Give Citizens a few ticks to publish a path on normal ground. At an
+      # unsafe edge, the controller falls back to a safe detour immediately.
+      empty-path-grace-ticks: 6
+      empty-path-force-repath-after-fallbacks: 1
+      empty-path-recovery-grace-ticks: 20
+      empty-path-force-repath-cooldown-ticks: 40
+      empty-path-local-step-after-fallbacks: 2
+      local-step-speed: 0.16
+      local-step-timeout-ticks: 24
+      local-step-recent-memory: 16
+      # Citizens' new A* directly rewrites Player velocity on 1.8 and is not
+      # compatible with natural jumping/knockback on this server core.
+      use-new-pathfinder: false
+      use-new-pathfinder-on-recovery: false
+    movement:
+      acceleration-per-tick: 0.08
+      deceleration-per-tick: 0.12
+      maximum-horizontal-speed: 0.32
+    entity-collision:
+      minimum-distance: 1.15
+      escape-speed: 0.18
+      resolve-after-stuck-ticks: 10
+    stuck-detector:
+      check-interval-ticks: 10
+      minimum-horizontal-movement: 0.12
+      minimum-target-progress: 0.18
+      minimum-route-displacement: 1.25
+      stuck-after-ticks: 30
+      no-target-progress-timeout-ticks: 80
+      reset-after-movement: 0.65
+      maximum-repeated-action-attempts: 3
     air-control-speed: 0.045
     air-control-max-horizontal-speed: 0.34
+    obstacle-jump:
+      enabled: true
+      path-check-distance: 0.75
+      horizontal-speed: 0.32
+      jump-velocity: 0.42
+      landing-timeout-ticks: 8
+    gap-jump:
+      enabled: true
+      max-gap-blocks: 2
+      immediate-max-gap-blocks: 1
+      route-first-stuck-ticks: 18
+      single-gap-speed: 0.38
+      horizontal-speed: 0.52
+      jump-velocity: 0.42
+      cooldown-ticks: 10
+      landing-timeout-ticks: 18
+    safety:
+      avoid-unsafe-forward-path: true
+      falling-velocity-cutoff: -0.04
+      forward-check-distance: 1.05
+      maximum-safe-drop-blocks: 3
+      edge-avoid-speed: 0.18
+      edge-detour-enabled: true
+      edge-detour-distance: 1.05
+      edge-detour-hold-ticks: 6
+      # Safe local movement may walk down one normal block, never a cliff.
+      maximum-controlled-drop-blocks: 1
+      # Validate Citizens' next horizontal path segment before every turn.
+      path-step-check-distance: 0.90
+      minimum-landing-support-samples: 7
+      airborne-recovery-enabled: true
+      airborne-recovery-ticks: 8
+      airborne-recovery-maximum-drop: 1.25
+      airborne-recovery-speed: 0.16
+      controlled-descent-air-speed: 0.14
+      edge-cling-recovery-enabled: true
+      edge-cling-recovery-speed: 0.12
+    block-collision:
+      enabled: true
+      resolve-after-stuck-ticks: 60
+      push-speed: 0.18
+      jump-velocity: 0.34
+      search-radius: 3
+  ai:
+    action-timeout-ticks: 40
+    enable-construction-actions: false
+    # Keep close PvP on Citizens' fast direct chase. The safe planner below
+    # only takes over for a wall, an elevation change, a void edge or no progress.
+    route-first-navigation: false
+    route-target-refresh-ticks: 20
+    route-path-update-ticks: 20
+    route-stationary-ticks: 60
+    allow-parkour-jumps: true
+    route-planner:
+      enabled: true
+      trigger-no-progress-ticks: 30
+      minimum-target-progress: 0.35
+      search-radius: 32
+      max-nodes: 900
+      replan-cooldown-ticks: 40
+      replan-target-move-distance: 2.5
+      waypoint-step-blocks: 4
+      waypoint-reach-distance: 0.30
+      waypoint-refresh-ticks: 20
+      waypoint-start-timeout-ticks: 8
+      goal-distance: 0.8
   building:
-    enabled: true
+    enabled: false
     material: WOOL
     materials:
       - WOOL
@@ -101,16 +206,35 @@ fight:
       - WOOD
     require-inventory-block: true
     require-ffa-registration: true
-    target-y-threshold: 1.15
-    stuck-ticks: 8
+    route-search-timeout-ticks: 1200
     combat-lock-ticks: 40
     enemy-nearby-range: 5.0
     jump-velocity: 0.42
-    jump-place-delay-ticks: 4
+    jump-place-delay-ticks: 2
+    place-window-ticks: 8
     minimum-feet-clearance: 0.72
     minimum-place-y-velocity: -0.12
     cooldown-ticks: 14
+    tower:
+      enabled: true
+      maximum-blocks-per-attempt: 6
+      maximum-height-gain: 6
+      start-y-threshold: 1.35
+      maximum-horizontal-distance: 5.5
+      land-delay-ticks: 5
+    bridge:
+      enabled: true
+      maximum-blocks-per-attempt: 12
+      cooldown-ticks: 6
     debug: false
+  breaking:
+    enabled: false
+    route-search-before-break-ticks: 160
+    duration-ticks: 12
+    cooldown-ticks: 30
+    debug: false
+  debug:
+    interval-ticks: 20
   detect-range: 24.0
   spawn-detect-range: 96.0
   initial-spawn-exit-only-ticks: 45
@@ -121,10 +245,6 @@ fight:
   too-close-distance: 0.85
   swing-range: 4.0
   hit-range: 3.15
-  damage: 7.0
-  damage-top-up:
-    enabled: true
-    minimum-ratio: 1.0
   health:
     maximum: 20.0
     invulnerable: false
@@ -166,6 +286,7 @@ fight:
         release-forward-max-ticks: 2
   strafe:
     enabled: true
+    maximum-target-y-difference: 0.75
     minimum-duration-ticks: 8
     maximum-duration-ticks: 24
     speed-multiplier: 0.11
@@ -287,7 +408,8 @@ random-names:
   - mRayn
 
 proxy-bridge:
-  enabled: true
+  enabled: false
+  local-heartbeat: false
   channel: AllianceBots
   server-name: ""
   update-interval-ticks: 20

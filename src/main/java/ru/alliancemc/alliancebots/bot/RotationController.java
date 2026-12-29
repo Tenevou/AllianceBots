@@ -18,16 +18,17 @@ public final class RotationController {
         if (!(entity instanceof Player) || target == null) {
             return;
         }
-        Location from = entity.getLocation();
-        Location targetLocation = target.getLocation();
+        Location from = ((Player) entity).getEyeLocation();
+        Location targetLocation = target.getEyeLocation();
         Vector direction = targetLocation.toVector().subtract(from.toVector());
-        direction.setY(0.0D);
-        if (direction.lengthSquared() < 0.0001) {
+        Vector horizontal = direction.clone();
+        horizontal.setY(0.0D);
+        if (horizontal.lengthSquared() < 0.0001D) {
             return;
         }
 
-        float targetYaw = yawFromDirection(direction);
-        float targetPitch = 0.0F;
+        float targetYaw = yawFromDirection(horizontal);
+        float targetPitch = pitchFromDirection(direction);
         float yaw = targetYaw;
         float pitch = targetPitch;
         if (bot.getSettings().isSmoothRotation()) {
@@ -50,7 +51,7 @@ public final class RotationController {
         }
 
         float targetYaw = yawFromDirection(horizontal);
-        float targetPitch = 0.0F;
+        float targetPitch = pitchFromDirection(direction);
         float yaw = targetYaw;
         float pitch = targetPitch;
         if (smooth && bot.getSettings().isSmoothRotation()) {
@@ -63,6 +64,11 @@ public final class RotationController {
 
     private float yawFromDirection(Vector direction) {
         return (float) Math.toDegrees(Math.atan2(-direction.getX(), direction.getZ()));
+    }
+
+    private float pitchFromDirection(Vector direction) {
+        double horizontal = Math.sqrt(direction.getX() * direction.getX() + direction.getZ() * direction.getZ());
+        return (float) -Math.toDegrees(Math.atan2(direction.getY(), horizontal));
     }
 
     private void setRotation(Entity entity, float yaw, float pitch) {

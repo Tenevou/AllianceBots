@@ -15,6 +15,14 @@ public final class ClipBotManager {
     private final Set<ClipBotTrait> bots = new LinkedHashSet<ClipBotTrait>();
     private BukkitTask task;
     private long tick;
+    private int searches;
+
+    // Bound the amount of synchronous terrain work when a whole group spawns.
+    boolean reserveSearch() {
+        if (searches >= 2) return false;
+        searches++;
+        return true;
+    }
 
     public ClipBotManager(AllianceBotsPlugin plugin) {
         this.plugin = plugin;
@@ -28,6 +36,17 @@ public final class ClipBotManager {
             @Override
             public void run() {
                 tick++;
+                if (tick == 200 || tick == 600) {
+                    for (ClipBotTrait bot : snapshot()) {
+                        Entity entity = bot.getNPC().getEntity();
+                        plugin.getLogger().info("FFA " + bot.getNPC().getName() + " running=" + bot.isRunning()
+                                + " difficulty=" + bot.getDifficulty() + " vsBots=" + bot.isAttackOtherBots()
+                                + " location=" + (entity == null ? "despawned" : entity.getWorld().getName() + " "
+                                + entity.getLocation().getBlockX() + "," + entity.getLocation().getBlockY() + ","
+                                + entity.getLocation().getBlockZ()) + " target=" + (bot.getTargetUuid() != null));
+                    }
+                }
+                searches = 0;
                 for (ClipBotTrait bot : snapshot()) {
                     bot.tick(tick);
                 }
@@ -46,7 +65,7 @@ public final class ClipBotManager {
             task = null;
         }
         for (ClipBotTrait bot : snapshot()) {
-            bot.stop(false);
+            bot.shutdown();
         }
         bots.clear();
     }

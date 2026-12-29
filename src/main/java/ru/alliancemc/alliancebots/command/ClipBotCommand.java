@@ -23,18 +23,18 @@ import org.bukkit.entity.EntityType;
 import org.bukkit.entity.Player;
 import ru.alliancemc.alliancebots.AllianceBotsPlugin;
 import ru.alliancemc.alliancebots.bot.BotDifficulty;
-import ru.alliancemc.alliancebots.bot.BotMode;
 import ru.alliancemc.alliancebots.bot.BotSettings;
 import ru.alliancemc.alliancebots.bot.ClipBotTrait;
 import ru.alliancemc.alliancebots.message.MessageService;
 
 public final class ClipBotCommand implements CommandExecutor, TabCompleter {
+    private static final List<String> ARMOR_COLORS = Arrays.asList("red", "blue", "green", "yellow", "none");
     private static final List<String> ROOT = Arrays.asList(
-            "create", "remove", "removeall", "mass", "spawnmany", "hunt", "masshunt", "select", "target",
-            "start", "stop", "teleport", "info", "list", "reload", "set", "mode", "difficulty", "strength",
+            "remove", "removeall", "mass", "spawnmany", "hunt", "masshunt", "select",
+            "start", "stop", "teleport", "info", "list", "reload", "set", "difficulty", "strength",
             "power", "fightall", "botfight", "setspawn", "respawn", "reset", "debug");
     private static final List<String> SET = Arrays.asList(
-            "swingrange", "hitrange", "cpsmin", "cpsmax", "speed", "damage",
+            "swingrange", "hitrange", "cpsmin", "cpsmax", "speed",
             "preferred-distance", "too-close-distance", "knockback-mode", "knockback-horizontal",
             "knockback-vertical", "knockback-extra-horizontal", "knockback-max-vertical", "invulnerable");
 
@@ -54,9 +54,7 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
             return true;
         }
         String sub = args[0].toLowerCase(Locale.ENGLISH);
-        if ("create".equals(sub)) {
-            create(sender, args);
-        } else if ("remove".equals(sub)) {
+        if ("remove".equals(sub)) {
             remove(sender, args);
         } else if ("removeall".equals(sub)) {
             removeAll(sender);
@@ -66,8 +64,6 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
             hunt(sender, args);
         } else if ("select".equals(sub)) {
             select(sender, args);
-        } else if ("target".equals(sub)) {
-            target(sender, args);
         } else if ("start".equals(sub)) {
             start(sender, args);
         } else if ("stop".equals(sub)) {
@@ -82,8 +78,6 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
             reload(sender);
         } else if ("set".equals(sub)) {
             set(sender, args);
-        } else if ("mode".equals(sub)) {
-            mode(sender, args);
         } else if ("difficulty".equals(sub) || "strength".equals(sub) || "power".equals(sub)) {
             difficulty(sender, args);
         } else if ("fightall".equals(sub) || "botfight".equals(sub)) {
@@ -100,43 +94,23 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
         return true;
     }
 
-    private void create(CommandSender sender, String[] args) {
-        if (!has(sender, "alliancebots.create")) {
-            return;
-        }
-        if (!(sender instanceof Player)) {
-            msg().send(sender, "&cOnly a player can create and spawn a bot at a location.");
-            return;
-        }
-        if (plugin.getBotManager().count() >= plugin.getMaximumBots()) {
-            msg().send(sender, "&cBot limit reached.");
-            return;
-        }
-        String name = args.length >= 2 ? args[1] : nextUniqueBotName();
-        NPC npc = createBot(uniqueBotName(name), ((Player) sender).getLocation());
-        select(sender, npc);
-        CitizensAPI.getNPCRegistry().saveToStore();
-        plugin.getProxyBridgeService().sendUpdate();
-        msg().send(sender, "&aCreated and selected clip bot &e" + npc.getName() + "&a.");
-    }
-
     private void remove(CommandSender sender, String[] args) {
         if (!has(sender, "alliancebots.create")) {
             return;
         }
         if (args.length < 2) {
-            msg().send(sender, "&cUsage: /clipbot remove <name>");
+            msg().send(sender, "&cUsage: /bot remove <name>");
             return;
         }
         NPC npc = findByName(args[1]);
-        if (npc == null || !npc.hasTrait(ClipBotTrait.class)) {
-            msg().send(sender, "&cClip bot not found.");
+        if (npc == null || !isFfaBot(npc)) {
+            msg().send(sender, "&cFFA bot not found.");
             return;
         }
         destroyBot(npc, sender, true);
         CitizensAPI.getNPCRegistry().saveToStore();
         plugin.getProxyBridgeService().sendUpdate();
-        msg().send(sender, "&aRemoved clip bot &e" + args[1] + "&a.");
+        msg().send(sender, "&aRemoved FFA bot &e" + args[1] + "&a.");
     }
 
     private void removeAll(CommandSender sender) {
@@ -146,18 +120,16 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
         massQueueGeneration++;
         List<NPC> bots = new ArrayList<NPC>();
         for (NPC npc : CitizensAPI.getNPCRegistry()) {
-            if (npc.hasTrait(ClipBotTrait.class)) {
+            if (isFfaBot(npc)) {
                 bots.add(npc);
             }
         }
         for (NPC npc : bots) {
             destroyBot(npc, sender, true);
         }
-        int orphans = cleanupOrphanBots(sender);
         CitizensAPI.getNPCRegistry().saveToStore();
         plugin.getProxyBridgeService().sendUpdate();
-        msg().send(sender, "&aRemoved &e" + bots.size() + " &aclip bots"
-                + (orphans > 0 ? " &aand &e" + orphans + " &aorphan bot entities" : "") + "&a.");
+        msg().send(sender, "&aRemoved &e" + bots.size() + " &aFFA bots.");
     }
 
     private void mass(CommandSender sender, String[] args) {
@@ -165,7 +137,7 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
             return;
         }
         if (args.length < 4) {
-            msg().send(sender, "&cUsage: /bot mass <count> <bot-vs-bot:true|false> <minutes> [easy|medium|hard] [join-interval-minutes]");
+            msg().send(sender, "&cUsage: /bot mass <count> <bot-vs-bot:true|false> <minutes> [easy|medium|hard] [join-interval-minutes] [red|blue]");
             return;
         }
         int count;
@@ -180,7 +152,7 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
             return;
         }
         spawnMassGroup(sender, count, options.botVsBot, minutes, options.joinIntervalMinutes,
-                options.difficulty, null, null, false);
+                options.difficulty, null, null, false, options.armorColorName);
     }
 
     private void hunt(CommandSender sender, String[] args) {
@@ -188,12 +160,12 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
             return;
         }
         if (args.length < 4) {
-            msg().send(sender, "&cUsage: /bot hunt <player> <count> <minutes> [easy|medium|hard] [join-interval-minutes] [bot-vs-bot:true|false]");
+            msg().send(sender, "&cUsage: /bot hunt <player> <count> <minutes> [easy|medium|hard] [join-interval-minutes] [bot-vs-bot:true|false] [red|blue]");
             return;
         }
         Player target = Bukkit.getPlayerExact(args[1]);
-        if (target == null || !target.isOnline()) {
-            msg().send(sender, "&cPlayer is not online.");
+        if (target == null || !target.isOnline() || !plugin.getBuildFfaIntegration().isFfaWorld(target.getWorld())) {
+            msg().send(sender, "&cPlayer is not in BuildFFA.");
             return;
         }
         int count;
@@ -208,11 +180,12 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
             return;
         }
         spawnMassGroup(sender, count, options.botVsBot, minutes, options.joinIntervalMinutes,
-                options.difficulty, target.getUniqueId(), target.getName(), true);
+                options.difficulty, target.getUniqueId(), target.getName(), true, options.armorColorName);
     }
 
     private void spawnMassGroup(CommandSender sender, int count, boolean botVsBot, int minutes, int joinIntervalMinutes,
-                                BotDifficulty difficulty, UUID targetUuid, String targetName, boolean lockedTarget) {
+                                BotDifficulty difficulty, UUID targetUuid, String targetName, boolean lockedTarget,
+                                String armorColorName) {
         int available = plugin.getMaximumBots() - plugin.getBotManager().count();
         if (count > available) {
             msg().send(sender, "&cBot limit reached. Available slots: " + Math.max(0, available) + ".");
@@ -222,8 +195,8 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
         if (spawn == null && sender instanceof Player) {
             spawn = ((Player) sender).getLocation();
         }
-        if (spawn == null) {
-            msg().send(sender, "&cBuildFFA spawn not found, and console has no location.");
+        if (spawn == null || !plugin.getBuildFfaIntegration().isFfaWorld(spawn.getWorld())) {
+            msg().send(sender, "&cNo active BuildFFA spawn. Run this command in an FFA world.");
             return;
         }
 
@@ -231,19 +204,21 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
         final BotDifficulty difficultyCopy = difficulty == null ? BotDifficulty.HARD : difficulty;
         final UUID targetUuidCopy = targetUuid;
         final boolean lockedTargetCopy = lockedTarget;
+        final String armorColorCopy = "none".equalsIgnoreCase(String.valueOf(armorColorName)) ? null : armorColorName;
         String targetPart = targetName == null ? "" : " Target: &e" + targetName + "&a.";
+        String armorPart = armorColorCopy == null ? "" : " Armor: &e" + armorColorCopy + "&a.";
         if (joinIntervalMinutes <= 0) {
             List<NPC> created = new ArrayList<NPC>();
             for (int i = 0; i < count; i++) {
                 created.add(spawnMassBot(spawn, botVsBot, reservedNames.get(i), difficultyCopy,
-                        targetUuidCopy, lockedTargetCopy));
+                        targetUuidCopy, lockedTargetCopy, armorColorCopy));
             }
             CitizensAPI.getNPCRegistry().saveToStore();
             plugin.getProxyBridgeService().sendUpdate();
             scheduleGradualRemoval(created, minutes);
             msg().send(sender, "&aSpawned &e" + created.size() + " &a" + difficultyCopy.name()
-                    + " FIGHT bots " + durationText(minutes) + "&a. Bot-vs-bot: &e" + botVsBot
-                    + "&a." + targetPart);
+                    + " FFA bots " + durationText(minutes) + "&a. Bot-vs-bot: &e" + botVsBot
+                    + "&a." + targetPart + armorPart);
             return;
         }
 
@@ -263,17 +238,20 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
                     if (plugin.getBotManager().count() >= plugin.getMaximumBots()) {
                         return;
                     }
-                    NPC npc = spawnMassBot(spawnCopy, botVsBotCopy, nameCopy, difficultyCopy,
-                            targetUuidCopy, lockedTargetCopy);
+                    Location active = plugin.getBuildFfaIntegration().getCurrentSpawn();
+                    if (active == null) active = spawnCopy;
+                    if (!plugin.getBuildFfaIntegration().isFfaWorld(active.getWorld())) return;
+                    NPC npc = spawnMassBot(active, botVsBotCopy, nameCopy, difficultyCopy,
+                            targetUuidCopy, lockedTargetCopy, armorColorCopy);
                     CitizensAPI.getNPCRegistry().saveToStore();
                     plugin.getProxyBridgeService().sendUpdate();
                     scheduleGradualRemoval(Arrays.asList(npc), minutesCopy);
                 }
             }, (long) index * joinIntervalMinutes * 60L * 20L);
         }
-        msg().send(sender, "&aQueued &e" + count + " &a" + difficultyCopy.name() + " FIGHT bots "
+        msg().send(sender, "&aQueued &e" + count + " &a" + difficultyCopy.name() + " FFA bots "
                 + durationText(minutes) + "&a. Join interval: &e" + joinIntervalMinutes + " min&a. Bot-vs-bot: &e"
-                + botVsBot + "&a." + targetPart);
+                + botVsBot + "&a." + targetPart + armorPart);
     }
 
     private NPC createBot(String name, Location location) {
@@ -284,10 +262,10 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
     }
 
     private NPC spawnMassBot(Location spawn, boolean botVsBot, String name, BotDifficulty difficulty,
-                             UUID targetUuid, boolean lockedTarget) {
+                             UUID targetUuid, boolean lockedTarget, String armorColorName) {
         NPC npc = createBot(uniqueBotName(name), spawn);
         ClipBotTrait bot = npc.getTrait(ClipBotTrait.class);
-        bot.setMode(BotMode.FIGHT);
+        bot.setArmorColorName(armorColorName);
         bot.setDifficulty(difficulty == null ? BotDifficulty.HARD : difficulty);
         bot.setAttackOtherBots(botVsBot);
         bot.setTargetLocked(lockedTarget);
@@ -316,7 +294,7 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
                     if (removalGeneration != massQueueGeneration) {
                         return;
                     }
-                    if (npc != null && npc.hasTrait(ClipBotTrait.class)) {
+                    if (npc != null && isFfaBot(npc)) {
                         destroyBot(npc, Bukkit.getConsoleSender(), true);
                         CitizensAPI.getNPCRegistry().saveToStore();
                         plugin.getProxyBridgeService().sendUpdate();
@@ -327,115 +305,16 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
     }
 
     private void destroyBot(NPC npc, CommandSender sender, boolean sendLeaveMessage) {
-        if (npc == null || !npc.hasTrait(ClipBotTrait.class)) {
+        if (npc == null || !isFfaBot(npc)) {
             return;
         }
         ClipBotTrait bot = npc.getTrait(ClipBotTrait.class);
         if (sendLeaveMessage && npc.isSpawned() && npc.getEntity() instanceof Player
-                && bot.getMode() == BotMode.FIGHT) {
+                && !bot.isRetired()) {
             plugin.getBuildFfaIntegration().sendLeaveMessage((Player) npc.getEntity());
         }
         bot.markRemoved();
         npc.destroy(sender == null ? Bukkit.getConsoleSender() : sender);
-    }
-
-    private int cleanupOrphanBots(CommandSender sender) {
-        int removed = 0;
-        CommandSender source = sender == null ? Bukkit.getConsoleSender() : sender;
-        List<NPC> orphanNpcs = new ArrayList<NPC>();
-        for (NPC npc : CitizensAPI.getNPCRegistry()) {
-            if (npc.hasTrait(ClipBotTrait.class)) {
-                continue;
-            }
-            if (isAllianceBotNpc(npc)) {
-                orphanNpcs.add(npc);
-            }
-        }
-        for (NPC npc : orphanNpcs) {
-            npc.destroy(source);
-            removed++;
-        }
-        List<Player> orphanPlayers = new ArrayList<Player>();
-        for (Player player : Bukkit.getOnlinePlayers()) {
-            if (!isAllianceBotOrphanPlayer(player)) {
-                continue;
-            }
-            orphanPlayers.add(player);
-        }
-        for (Player player : orphanPlayers) {
-            NPC npc = CitizensAPI.getNPCRegistry().getNPC(player);
-            if (npc != null) {
-                npc.destroy(source);
-            } else {
-                player.remove();
-            }
-            removed++;
-        }
-        return removed;
-    }
-
-    private boolean isAllianceBotNpc(NPC npc) {
-        if (npc == null || npc.hasTrait(ClipBotTrait.class)) {
-            return false;
-        }
-        if (npc.isSpawned() && npc.getEntity() instanceof Player
-                && isAllianceBotOrphanPlayer((Player) npc.getEntity())) {
-            return true;
-        }
-        Location stored = npc.getStoredLocation();
-        return stored != null && stored.getWorld() != null
-                && plugin.getBuildFfaIntegration().isFfaWorld(stored.getWorld())
-                && looksLikeGeneratedBotName(npc.getName());
-    }
-
-    private boolean isAllianceBotOrphanPlayer(Player player) {
-        if (player == null || !isLikelyNpc(player)) {
-            return false;
-        }
-        NPC npc = CitizensAPI.getNPCRegistry().getNPC(player);
-        if (npc != null && npc.hasTrait(ClipBotTrait.class)) {
-            return false;
-        }
-        if (player.hasMetadata("alliancebots") || player.hasMetadata("AllianceBotsNPC")) {
-            return true;
-        }
-        return player.getWorld() != null
-                && plugin.getBuildFfaIntegration().isFfaWorld(player.getWorld())
-                && isLikelyNpc(player)
-                && looksLikeGeneratedBotName(player.getName());
-    }
-
-    private boolean isLikelyNpc(Player player) {
-        return CitizensAPI.getNPCRegistry().isNPC(player)
-                || player.hasMetadata("NPC")
-                || player.hasMetadata("CitizensNPC")
-                || player.hasMetadata("AllianceBotsNPC")
-                || player.hasMetadata("alliancebots");
-    }
-
-    private boolean looksLikeGeneratedBotName(String name) {
-        if (name == null || name.length() == 0) {
-            return false;
-        }
-        String base = stripTrailingDigits(sanitizeBotName(name)).toLowerCase(Locale.ENGLISH);
-        for (String configured : getRandomNamePool()) {
-            String candidate = stripTrailingDigits(sanitizeBotName(configured)).toLowerCase(Locale.ENGLISH);
-            if (base.equals(candidate)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private String stripTrailingDigits(String value) {
-        if (value == null) {
-            return "";
-        }
-        int end = value.length();
-        while (end > 0 && Character.isDigit(value.charAt(end - 1))) {
-            end--;
-        }
-        return value.substring(0, end);
     }
 
     private void select(CommandSender sender, String[] args) {
@@ -443,38 +322,16 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
             return;
         }
         if (args.length < 2) {
-            msg().send(sender, "&cUsage: /clipbot select <name>");
+            msg().send(sender, "&cUsage: /bot select <name>");
             return;
         }
         NPC npc = findByName(args[1]);
-        if (npc == null || !npc.hasTrait(ClipBotTrait.class)) {
-            msg().send(sender, "&cClip bot not found.");
+        if (npc == null || !isFfaBot(npc)) {
+            msg().send(sender, "&cFFA bot not found.");
             return;
         }
         select(sender, npc);
         msg().send(sender, "&aSelected &e" + npc.getName() + "&a.");
-    }
-
-    private void target(CommandSender sender, String[] args) {
-        if (!has(sender, "alliancebots.control")) {
-            return;
-        }
-        if (args.length < 2) {
-            msg().send(sender, "&cUsage: /clipbot target <player>");
-            return;
-        }
-        ClipBotTrait bot = args.length >= 3 ? namedBot(sender, args[1]) : selectedBot(sender);
-        if (bot == null) {
-            return;
-        }
-        Player target = Bukkit.getPlayerExact(args.length >= 3 ? args[2] : args[1]);
-        if (target == null || !target.isOnline()) {
-            msg().send(sender, "&cPlayer is not online.");
-            return;
-        }
-        bot.setTarget(target);
-        CitizensAPI.getNPCRegistry().saveToStore();
-        msg().send(sender, "&aTarget set to &e" + target.getName() + "&a.");
     }
 
     private void start(CommandSender sender, String[] args) {
@@ -485,13 +342,13 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
         if (bot == null) {
             return;
         }
-        if (bot.getMode() != BotMode.FIGHT && bot.getTargetUuid() == null) {
-            msg().send(sender, "&cSet a target first.");
+        bot.start();
+        if (!bot.isRunning()) {
+            msg().send(sender, "&cNo valid BuildFFA spawn.");
             return;
         }
-        bot.start();
         CitizensAPI.getNPCRegistry().saveToStore();
-        msg().send(sender, "&aClip bot started.");
+        msg().send(sender, "&aFFA bot started.");
     }
 
     private void stop(CommandSender sender, String[] args) {
@@ -504,7 +361,7 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
         }
         bot.stop(true);
         CitizensAPI.getNPCRegistry().saveToStore();
-        msg().send(sender, "&aClip bot stopped.");
+        msg().send(sender, "&aFFA bot stopped.");
     }
 
     private void teleport(CommandSender sender) {
@@ -520,6 +377,10 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
             return;
         }
         Location location = ((Player) sender).getLocation();
+        if (!plugin.getBuildFfaIntegration().isFfaWorld(location.getWorld())) {
+            msg().send(sender, "&cTeleport is only available in BuildFFA.");
+            return;
+        }
         if (bot.getNPC().isSpawned()) {
             bot.getNPC().teleport(location, org.bukkit.event.player.PlayerTeleportEvent.TeleportCause.PLUGIN);
         } else {
@@ -538,13 +399,13 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
         }
         BotSettings settings = bot.getSettings();
         msg().send(sender, "&6NPC: &e" + bot.getNPC().getName() + " &7(id " + bot.getNPC().getId() + ")");
-        msg().send(sender, "&6Mode: &e" + bot.getMode() + " &6Difficulty: &e" + bot.getDifficulty());
+        msg().send(sender, "&6Difficulty: &e" + bot.getDifficulty());
         msg().send(sender, "&6State: &e" + bot.getState() + " &6Running: &e" + bot.isRunning());
         msg().send(sender, "&6Target UUID: &e" + (bot.getTargetUuid() == null ? "none" : bot.getTargetUuid().toString())
                 + " &6Locked: &e" + bot.isTargetLocked());
         msg().send(sender, "&6Ranges: &eswing " + settings.getSwingRange() + " hit " + settings.getHitRange());
         msg().send(sender, "&6CPS: &e" + settings.getCpsMin() + "-" + settings.getCpsMax()
-                + " &6Speed: &e" + settings.getMovementSpeed() + " &6Damage: &e" + settings.getDamage());
+                + " &6Speed: &e" + settings.getMovementSpeed());
         msg().send(sender, "&6Distance: &epreferred " + settings.getPreferredDistance()
                 + " too-close " + settings.getTooCloseDistance());
     }
@@ -555,11 +416,11 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
         }
         List<String> names = new ArrayList<String>();
         for (NPC npc : CitizensAPI.getNPCRegistry()) {
-            if (npc.hasTrait(ClipBotTrait.class)) {
+            if (isFfaBot(npc)) {
                 names.add(npc.getName() + "#" + npc.getId());
             }
         }
-        msg().send(sender, names.isEmpty() ? "&eNo clip bots." : "&aClip bots: &e" + join(names));
+        msg().send(sender, names.isEmpty() ? "&eNo FFA bots." : "&aFFA bots: &e" + join(names));
     }
 
     private void reload(CommandSender sender) {
@@ -575,7 +436,7 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
             return;
         }
         if (args.length < 3) {
-            msg().send(sender, "&cUsage: /clipbot set [name] <option> <value>");
+            msg().send(sender, "&cUsage: /bot set [name] <option> <value>");
             return;
         }
         ClipBotTrait bot;
@@ -614,8 +475,6 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
             settings.setCpsMax(parseInt(value));
         } else if ("speed".equals(option)) {
             settings.setMovementSpeed(parseDouble(value));
-        } else if ("damage".equals(option)) {
-            settings.setDamage(parseDouble(value));
         } else if ("preferred-distance".equals(option)) {
             settings.setPreferredDistance(parseDouble(value));
         } else if ("too-close-distance".equals(option)) {
@@ -635,24 +494,6 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
         } else {
             throw new IllegalArgumentException("Unknown setting.");
         }
-    }
-
-    private void mode(CommandSender sender, String[] args) {
-        if (!has(sender, "alliancebots.control")) {
-            return;
-        }
-        if (args.length < 2) {
-            msg().send(sender, "&cUsage: /bot mode [name] <clip|fight>");
-            return;
-        }
-        ClipBotTrait bot = args.length >= 3 ? namedBot(sender, args[1]) : selectedBot(sender);
-        if (bot == null) {
-            return;
-        }
-        BotMode mode = BotMode.parse(args.length >= 3 ? args[2] : args[1]);
-        bot.setMode(mode);
-        CitizensAPI.getNPCRegistry().saveToStore();
-        msg().send(sender, "&fMode set to &a" + mode + "&f.");
     }
 
     private void difficulty(CommandSender sender, String[] args) {
@@ -684,13 +525,10 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
         boolean enabled = parseBoolean(args[1]);
         int changed = 0;
         for (NPC npc : CitizensAPI.getNPCRegistry()) {
-            if (!npc.hasTrait(ClipBotTrait.class)) {
+            if (!isFfaBot(npc)) {
                 continue;
             }
             ClipBotTrait bot = npc.getTrait(ClipBotTrait.class);
-            if (bot.getMode() != BotMode.FIGHT) {
-                continue;
-            }
             bot.setAttackOtherBots(enabled);
             if (enabled) {
                 bot.setTargetLocked(false);
@@ -699,7 +537,7 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
         }
         CitizensAPI.getNPCRegistry().saveToStore();
         msg().send(sender, "&aBot-vs-bot is now &e" + (enabled ? "on" : "off")
-                + " &afor &e" + changed + " &aFIGHT bots.");
+                + " &afor &e" + changed + " &aFFA bots.");
     }
 
     private void setSpawn(CommandSender sender, String[] args) {
@@ -712,6 +550,10 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
         }
         ClipBotTrait bot = args.length >= 2 ? namedBot(sender, args[1]) : selectedBot(sender);
         if (bot == null) {
+            return;
+        }
+        if (!plugin.getBuildFfaIntegration().isFfaWorld(((Player) sender).getWorld())) {
+            msg().send(sender, "&cSet the spawn in BuildFFA.");
             return;
         }
         bot.setSpawnLocation(((Player) sender).getLocation());
@@ -728,7 +570,7 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
             return;
         }
         bot.respawn();
-        msg().send(sender, "&aBot respawned.");
+        msg().send(sender, bot.isRunning() ? "&aBot respawned." : "&cNo valid BuildFFA spawn.");
     }
 
     private void debug(CommandSender sender, String[] args) {
@@ -791,6 +633,7 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
         boolean difficultySet = false;
         boolean joinIntervalSet = false;
         boolean botVsBotSet = false;
+        boolean armorColorSet = false;
         for (int i = startIndex; i < args.length; i++) {
             String token = args[i];
             BotDifficulty difficulty = parseDifficultyToken(token);
@@ -810,6 +653,15 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
                 botVsBotSet = true;
                 continue;
             }
+            String armorColor = parseArmorColorToken(token);
+            if (armorColor != null) {
+                if (armorColorSet) {
+                    throw new IllegalArgumentException("Armor color is already set.");
+                }
+                options.armorColorName = armorColor;
+                armorColorSet = true;
+                continue;
+            }
             if (isIntegerToken(token)) {
                 if (joinIntervalSet) {
                     throw new IllegalArgumentException("Join interval is already set.");
@@ -821,6 +673,38 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
             throw new IllegalArgumentException("Unknown spawn option: " + token + ".");
         }
         return options;
+    }
+
+    private String parseArmorColorToken(String value) {
+        if (value == null) {
+            return null;
+        }
+        String normalized = value.trim().toLowerCase(Locale.ENGLISH);
+        int separator = normalized.indexOf(':');
+        if (separator >= 0) {
+            String prefix = normalized.substring(0, separator);
+            if (!"armor".equals(prefix) && !"armour".equals(prefix) && !"броня".equals(prefix)) {
+                return null;
+            }
+            normalized = normalized.substring(separator + 1);
+        }
+        if ("none".equals(normalized) || "default".equals(normalized) || "обычно".equals(normalized)
+                || "обычная".equals(normalized)) {
+            return "none";
+        }
+        if ("red".equals(normalized) || "красный".equals(normalized) || "красная".equals(normalized)) {
+            return "red";
+        }
+        if ("blue".equals(normalized) || "синий".equals(normalized) || "синяя".equals(normalized)) {
+            return "blue";
+        }
+        if ("green".equals(normalized) || "зелёный".equals(normalized) || "зеленый".equals(normalized)) {
+            return "green";
+        }
+        if ("yellow".equals(normalized) || "жёлтый".equals(normalized) || "желтый".equals(normalized)) {
+            return "yellow";
+        }
+        return null;
     }
 
     private String durationText(int minutes) {
@@ -979,6 +863,10 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
         return findByName(name) != null;
     }
 
+    private boolean isFfaBot(NPC npc) {
+        return ru.alliancemc.alliancebots.api.AllianceBotsAPI.isBot(npc);
+    }
+
     private ClipBotTrait selectedBot(CommandSender sender) {
         NPC npc = CitizensAPI.getDefaultNPCSelector().getSelected(sender);
         if (npc == null) {
@@ -987,8 +875,8 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
                 npc = CitizensAPI.getNPCRegistry().getByUniqueIdGlobal(uuid);
             }
         }
-        if (npc == null || !npc.hasTrait(ClipBotTrait.class)) {
-            msg().send(sender, "&cSelect a clip bot first with /clipbot select <name> or Citizens /npc select.");
+        if (npc == null || !isFfaBot(npc)) {
+            msg().send(sender, "&cSelect an FFA bot first with /bot select <name> or Citizens /npc select.");
             return null;
         }
         return npc.getTrait(ClipBotTrait.class);
@@ -996,8 +884,8 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
 
     private ClipBotTrait namedBot(CommandSender sender, String name) {
         NPC npc = findByName(name);
-        if (npc == null || !npc.hasTrait(ClipBotTrait.class)) {
-            msg().send(sender, "&cClip bot not found.");
+        if (npc == null || !isFfaBot(npc)) {
+            msg().send(sender, "&cFFA bot not found.");
             return null;
         }
         select(sender, npc);
@@ -1034,14 +922,14 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
     }
 
     private void help(CommandSender sender) {
-        msg().send(sender, "&e/clipbot create [name] &7| &e/bot mass <count> <bot-vs-bot:true|false> <minutes> [join-interval] [difficulty]");
-        msg().send(sender, "&e/bot hunt <player> <count> <minutes> [difficulty] [join-interval-minutes] [bot-vs-bot]");
-        msg().send(sender, "&e/clipbot remove <name> &7| &e/bot removeall");
-        msg().send(sender, "&e/clipbot select <name> &7| &e/clipbot target <player>");
-        msg().send(sender, "&e/clipbot start &7| &e/clipbot stop &7| &e/clipbot teleport");
-        msg().send(sender, "&e/bot mode [name] <clip|fight> &7| &e/bot difficulty [name] <easy|medium|hard> &7| &e/bot fightall <on|off>");
+        msg().send(sender, "&e/bot mass <count> <bot-vs-bot:true|false> <minutes> [join-interval] [difficulty] [red|blue]");
+        msg().send(sender, "&e/bot hunt <player> <count> <minutes> [difficulty] [join-interval-minutes] [bot-vs-bot] [red|blue]");
+        msg().send(sender, "&e/bot remove <name> &7| &e/bot removeall");
+        msg().send(sender, "&e/bot select <name>");
+        msg().send(sender, "&e/bot start &7| &e/bot stop &7| &e/bot teleport");
+        msg().send(sender, "&e/bot difficulty [name] <easy|medium|hard> &7| &e/bot fightall <on|off>");
         msg().send(sender, "&e/bot setspawn [name] &7| &e/bot respawn [name] &7| &e/bot debug [name] <on|off>");
-        msg().send(sender, "&e/clipbot info &7| &e/clipbot list &7| &e/clipbot set [name] <option> <value>");
+        msg().send(sender, "&e/bot info &7| &e/bot list &7| &e/bot set [name] <option> <value>");
     }
 
     private MessageService msg() {
@@ -1074,8 +962,10 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
             if (args.length == 4) {
                 return startsWith(Arrays.asList("1", "5", "10", "30"), args[3]);
             }
-            if (args.length == 5 || args.length == 6) {
-                return startsWith(Arrays.asList("0", "easy", "medium", "hard", "1", "2", "5", "10"), args[args.length - 1]);
+            if (args.length >= 5 && args.length <= 7) {
+                List<String> values = new ArrayList<String>(Arrays.asList("0", "easy", "medium", "hard", "1", "2", "5", "10"));
+                values.addAll(ARMOR_COLORS);
+                return startsWith(values, args[args.length - 1]);
             }
             return new ArrayList<String>();
         }
@@ -1093,9 +983,11 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
             if (args.length == 4) {
                 return startsWith(Arrays.asList("1", "5", "10", "30"), args[3]);
             }
-            if (args.length >= 5 && args.length <= 7) {
-                return startsWith(Arrays.asList("0", "easy", "medium", "hard", "1", "2", "5", "10", "false", "true"),
-                        args[args.length - 1]);
+            if (args.length >= 5 && args.length <= 8) {
+                List<String> values = new ArrayList<String>(Arrays.asList(
+                        "0", "easy", "medium", "hard", "1", "2", "5", "10", "false", "true"));
+                values.addAll(ARMOR_COLORS);
+                return startsWith(values, args[args.length - 1]);
             }
             return new ArrayList<String>();
         }
@@ -1113,16 +1005,6 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
                 return startsWith(SET, args[2]);
             }
             return new ArrayList<String>();
-        }
-        if (args.length == 2 && ("mode".equalsIgnoreCase(args[0]))) {
-            List<String> values = new ArrayList<String>();
-            values.add("clip");
-            values.add("fight");
-            values.addAll(botNames());
-            return startsWith(values, args[1]);
-        }
-        if (args.length == 3 && "mode".equalsIgnoreCase(args[0])) {
-            return startsWith(Arrays.asList("clip", "fight"), args[2]);
         }
         if (args.length == 2 && ("difficulty".equalsIgnoreCase(args[0])
                 || "strength".equalsIgnoreCase(args[0]) || "power".equalsIgnoreCase(args[0]))) {
@@ -1153,44 +1035,13 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
                 || "reset".equalsIgnoreCase(args[0]))) {
             return startsWith(botNames(), args[1]);
         }
-        if (args.length == 2 && "target".equalsIgnoreCase(args[0])) {
-            List<String> values = new ArrayList<String>();
-            values.addAll(botNames());
-            for (Player player : Bukkit.getOnlinePlayers()) {
-                values.add(player.getName());
-            }
-            return startsWith(values, args[1]);
-        }
-        if (args.length == 3 && "target".equalsIgnoreCase(args[0])) {
-            List<String> names = new ArrayList<String>();
-            for (Player player : Bukkit.getOnlinePlayers()) {
-                names.add(player.getName());
-            }
-            return startsWith(names, args[2]);
-        }
-        if (args.length == 2 && ("select".equalsIgnoreCase(args[0]) || "remove".equalsIgnoreCase(args[0]))) {
-            List<String> names = new ArrayList<String>();
-            for (NPC npc : CitizensAPI.getNPCRegistry()) {
-                if (npc.hasTrait(ClipBotTrait.class)) {
-                    names.add(npc.getName());
-                }
-            }
-            return startsWith(names, args[1]);
-        }
-        if (args.length == 2 && "target".equalsIgnoreCase(args[0])) {
-            List<String> names = new ArrayList<String>();
-            for (Player player : Bukkit.getOnlinePlayers()) {
-                names.add(player.getName());
-            }
-            return startsWith(names, args[1]);
-        }
         return new ArrayList<String>();
     }
 
     private List<String> botNames() {
         List<String> names = new ArrayList<String>();
         for (NPC npc : CitizensAPI.getNPCRegistry()) {
-            if (npc.hasTrait(ClipBotTrait.class)) {
+            if (isFfaBot(npc)) {
                 names.add(npc.getName());
             }
         }
@@ -1212,5 +1063,6 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
         private BotDifficulty difficulty;
         private int joinIntervalMinutes;
         private boolean botVsBot;
+        private String armorColorName;
     }
 }

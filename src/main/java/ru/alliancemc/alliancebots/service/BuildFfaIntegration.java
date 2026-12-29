@@ -1,7 +1,6 @@
 package ru.alliancemc.alliancebots.service;
 
 import java.lang.reflect.Field;
-import java.lang.reflect.Array;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.util.List;
@@ -15,10 +14,13 @@ import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.World;
 import org.bukkit.block.Block;
+import org.bukkit.block.BlockFace;
+import org.bukkit.block.BlockState;
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.file.FileConfiguration;
 import org.bukkit.entity.Player;
 import org.bukkit.event.entity.EntityDamageEvent;
+import org.bukkit.event.block.BlockPlaceEvent;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.PlayerInventory;
 import org.bukkit.metadata.MetadataValue;
@@ -211,6 +213,126 @@ public final class BuildFfaIntegration {
             }
             return false;
         }
+    }
+
+    @SuppressWarnings("deprecation")
+    public boolean placeBotBlock(Player player, Block target, ItemStack item) {
+        if (player == null || target == null || item == null || item.getType() == Material.AIR
+                || !item.getType().isBlock() || !isAvailable() || !isFfaWorld(target.getWorld())) {
+            return false;
+        }
+        if (target.getType() != Material.AIR || target.getY() > getMaxBuildY(target.getWorld())) {
+            return false;
+        }
+        BlockState previous = target.getState();
+        Block against = findPlacementSupport(target);
+        if (against == null) {
+            return false;
+        }
+        byte data = item.getData() == null ? 0 : item.getData().getData();
+        target.setTypeIdAndData(item.getType().getId(), data, true);
+        BlockPlaceEvent event = new BlockPlaceEvent(target, previous, against, item.clone(), player, true);
+        Bukkit.getPluginManager().callEvent(event);
+        if (event.isCancelled() || !event.canBuild()) {
+            previous.update(true, false);
+            return false;
+        }
+        return isRegisteredPlacedBlock(target) || registerPlacedBlock(target, item.getType(), player);
+    }
+
+    public boolean isRegisteredPlacedBlock(Block block) {
+        if (block == null || !isAvailable()) {
+            return false;
+        }
+        try {
+            Class<?> blockingClass = Class.forName("rbw.alliancemc.bffa.listeners.Blocking");
+            Field field = blockingClass.getField("placedBlocks");
+            Object value = field.get(null);
+            return value instanceof Map && ((Map<?, ?>) value).containsKey(block);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    public boolean breakRegisteredPlacedBlock(Block block) {
+        if (block == null || !isRegisteredPlacedBlock(block)) {
+            return false;
+        }
+        try {
+            Class<?> blockingClass = Class.forName("rbw.alliancemc.bffa.listeners.Blocking");
+            Field placedBlocksField = blockingClass.getField("placedBlocks");
+            Object value = placedBlocksField.get(null);
+            if (!(value instanceof Map)) {
+                return false;
+            }
+            Map<?, ?> placedBlocks = (Map<?, ?>) value;
+            Object task = placedBlocks.get(block);
+            if (task == null) {
+                return false;
+            }
+            Field playerField = task.getClass().getField("player");
+            Field materialField = task.getClass().getField("toGive");
+            Object owner = playerField.get(task);
+            Object material = materialField.get(task);
+            invokeIfPresent(task, "cancel");
+            block.setType(Material.AIR);
+            if (owner instanceof Player && material instanceof Material) {
+                Method giveBack = task.getClass().getMethod("giveBlockBack", Player.class, Material.class);
+                giveBack.invoke(null, owner, material);
+            }
+            return true;
+        } catch (Exception ex) {
+            if (plugin.getConfig().getBoolean("fight.building.debug", false)) {
+                plugin.getLogger().warning("BuildFFA registered block break failed: " + ex.getMessage());
+            }
+            return false;
+        }
+    }
+
+    @SuppressWarnings({"rawtypes", "unchecked"})
+    public boolean breakFfaBlock(Block block) {
+        if (block == null || block.getType() == Material.AIR || !isAvailable() || !isFfaWorld(block.getWorld())
+                || block.getY() > getMaxBuildY(block.getWorld())) {
+            return false;
+        }
+        if (isRegisteredPlacedBlock(block)) {
+            return breakRegisteredPlacedBlock(block);
+        }
+        try {
+            Class<?> blockingClass = Class.forName("rbw.alliancemc.bffa.listeners.Blocking");
+            Field replacingBlocksField = blockingClass.getField("replacingBlocks");
+            Object value = replacingBlocksField.get(null);
+            if (!(value instanceof Map)) {
+                return false;
+            }
+            Map replacingBlocks = (Map) value;
+            if (replacingBlocks.containsKey(block)) {
+                return false;
+            }
+            Class<?> taskClass = Class.forName("rbw.alliancemc.bffa.objects.tasks.ReplacingTask");
+            Constructor<?> constructor = taskClass.getConstructor(Block.class);
+            Object task = constructor.newInstance(block);
+            replacingBlocks.put(block, task);
+            return true;
+        } catch (Exception ex) {
+            if (plugin.getConfig().getBoolean("fight.breaking.debug", false)) {
+                plugin.getLogger().warning("BuildFFA map block break failed: " + ex.getMessage());
+            }
+            return false;
+        }
+    }
+
+    private Block findPlacementSupport(Block target) {
+        BlockFace[] faces = new BlockFace[] {
+            BlockFace.DOWN, BlockFace.NORTH, BlockFace.SOUTH, BlockFace.WEST, BlockFace.EAST
+        };
+        for (BlockFace face : faces) {
+            Block support = target.getRelative(face);
+            if (support.getType() != Material.AIR && support.getType().isSolid()) {
+                return support;
+            }
+        }
+        return null;
     }
 
     public long getCombatLogMillis() {
@@ -520,8 +642,36 @@ public final class BuildFfaIntegration {
         }, delay);
     }
 
+    public void syncHeldItem(ClipBotTrait bot) {
+        if (bot == null || bot.getNPC() == null || !bot.getNPC().isSpawned()
+                || !(bot.getNPC().getEntity() instanceof Player)) {
+            return;
+        }
+        Player player = (Player) bot.getNPC().getEntity();
+        int selectedSlot = Math.max(0, Math.min(8, bot.getBotInventory().getSelectedHotbarSlot()));
+        ItemStack selected = bot.getBotInventory().getSelectedItem();
+        ItemStack displayed = selected == null || selected.getAmount() <= 0 || selected.getType() == Material.AIR
+                ? new ItemStack(Material.AIR) : selected.clone();
+        player.getInventory().setHeldItemSlot(selectedSlot);
+        player.getInventory().setItem(selectedSlot,
+                displayed.getType() == Material.AIR ? null : displayed.clone());
+        player.updateInventory();
+        try {
+            sendEquipmentPacket(player, 0, displayed);
+        } catch (Exception ex) {
+            if (plugin.getConfig().getBoolean("fight.tab.debug", false)) {
+                plugin.getLogger().warning("Held item sync failed: " + ex.getMessage());
+            }
+        }
+    }
+
     public void syncHeldItem(Player player) {
         if (player == null || !player.isValid()) {
+            return;
+        }
+        NPC npc = CitizensAPI.getNPCRegistry().getNPC(player);
+        if (npc != null && npc.hasTrait(ClipBotTrait.class)) {
+            syncHeldItem(npc.getTrait(ClipBotTrait.class));
             return;
         }
         try {
@@ -600,13 +750,7 @@ public final class BuildFfaIntegration {
         if (player == null) {
             return;
         }
-        ensurePlayerListEntry(player);
         applyTabIntegrationNow(player);
-        schedulePlayerListEntry(player, 3L);
-        schedulePlayerListEntry(player, 10L);
-        schedulePlayerListEntry(player, 40L);
-        schedulePlayerListEntry(player, 100L);
-        schedulePlayerListEntry(player, 200L);
         scheduleTabIntegration(player, 1L);
         scheduleTabIntegration(player, 10L);
         scheduleTabIntegration(player, 40L);
@@ -616,42 +760,6 @@ public final class BuildFfaIntegration {
         scheduleScoreboardFallback(player, 20L);
         scheduleScoreboardFallback(player, 100L);
         scheduleScoreboardFallback(player, 200L);
-        if (!plugin.getConfig().getBoolean("fight.tab.hide-from-player-list", false)) {
-            return;
-        }
-        plugin.getServer().getScheduler().runTaskLater(plugin, new Runnable() {
-            @Override
-            public void run() {
-                removeFromPlayerList(player);
-            }
-        }, 60L);
-    }
-
-    private void schedulePlayerListEntry(final Player player, long delay) {
-        if (!plugin.getConfig().getBoolean("fight.tab.force-player-list-entry", true)) {
-            return;
-        }
-        plugin.getServer().getScheduler().runTaskLater(plugin, new Runnable() {
-            @Override
-            public void run() {
-                ensurePlayerListEntry(player);
-            }
-        }, delay);
-    }
-
-    private void ensurePlayerListEntry(Player player) {
-        if (!plugin.getConfig().getBoolean("fight.tab.force-player-list-entry", true)
-                || player == null || !player.isValid()) {
-            return;
-        }
-        try {
-            sendPlayerInfoPacket(player, "ADD_PLAYER");
-            syncEquipment(player);
-        } catch (Exception ex) {
-            if (plugin.getConfig().getBoolean("fight.tab.debug", false)) {
-                plugin.getLogger().warning("TAB player-list add failed: " + ex.getMessage());
-            }
-        }
     }
 
     private void scheduleTabIntegration(final Player player, long delay) {
@@ -702,7 +810,7 @@ public final class BuildFfaIntegration {
     }
 
     private void applyTabNameManagers(Object api, Class<?> apiClass, Object tabPlayer, Player player) {
-        String prefix = plugin.getConfig().getString("fight.tab.nametag-prefix", "&7");
+        String prefix = plugin.getConfig().getString("fight.tab.nametag-prefix", "&7[bots] &f");
         String suffix = plugin.getConfig().getString("fight.tab.nametag-suffix", "");
         try {
             Object nameTagManager = apiClass.getMethod("getNameTagManager").invoke(api);
@@ -714,18 +822,6 @@ public final class BuildFfaIntegration {
             }
         } catch (Exception ignored) {
             // NameTag feature can be disabled in TAB config.
-        }
-        try {
-            Object tabListFormatManager = apiClass.getMethod("getTabListFormatManager").invoke(api);
-            if (tabListFormatManager != null) {
-                String tabPrefix = plugin.getConfig().getString("fight.tab.tablist-prefix", prefix);
-                String tabSuffix = plugin.getConfig().getString("fight.tab.tablist-suffix", suffix);
-                invokeIfPresent(tabListFormatManager, "setPrefix", tabPlayer, tabPrefix);
-                invokeIfPresent(tabListFormatManager, "setSuffix", tabPlayer, tabSuffix);
-                invokeIfPresent(tabListFormatManager, "setName", tabPlayer, null);
-            }
-        } catch (Exception ignored) {
-            // TabList formatting can be disabled in TAB config.
         }
     }
 
@@ -749,7 +845,7 @@ public final class BuildFfaIntegration {
         }
         String teamName = getScoreboardTeamName();
         String prefix = ChatColor.translateAlternateColorCodes('&',
-                plugin.getConfig().getString("fight.tab.fallback-scoreboard-prefix", "&7"));
+                plugin.getConfig().getString("fight.tab.fallback-scoreboard-prefix", "&7[bots] &f"));
         String suffix = ChatColor.translateAlternateColorCodes('&',
                 plugin.getConfig().getString("fight.tab.fallback-scoreboard-suffix", ""));
         try {
@@ -778,9 +874,9 @@ public final class BuildFfaIntegration {
         }
         String teamName = getScoreboardTeamName();
         String prefix = ChatColor.translateAlternateColorCodes('&',
-                plugin.getConfig().getString("fight.tab.fallback-scoreboard-prefix", "&7"));
+                plugin.getConfig().getString("fight.tab.fallback-scoreboard-prefix", "&7[bots] &f"));
         String suffix = ChatColor.translateAlternateColorCodes('&',
-                plugin.getConfig().getString("fight.tab.fallback-scoreboard-suffix", "&7 [0]"));
+                plugin.getConfig().getString("fight.tab.fallback-scoreboard-suffix", ""));
         Scoreboard scoreboard = viewer.getScoreboard();
         if (scoreboard == null) {
             scoreboard = Bukkit.getScoreboardManager().getMainScoreboard();
@@ -827,11 +923,9 @@ public final class BuildFfaIntegration {
             Player botPlayer = (Player) npc.getEntity();
             try {
                 if (shouldSendVisiblePacket(botPlayer, viewer)) {
-                    sendPlayerInfoPacket(botPlayer, viewer, "ADD_PLAYER");
+                    // Citizens owns skin packets. Never re-add an NPC to the player list.
                     applyScoreboardFallback(botPlayer, viewer);
                     syncEquipment(botPlayer, viewer);
-                } else {
-                    sendPlayerInfoPacket(botPlayer, viewer, "REMOVE_PLAYER");
                 }
             } catch (Exception ex) {
                 if (plugin.getConfig().getBoolean("fight.tab.debug", false)) {
@@ -853,13 +947,6 @@ public final class BuildFfaIntegration {
         if (player == null || !player.isValid()) {
             return;
         }
-        try {
-            Object playerHandle = player.getClass().getMethod("getHandle").invoke(player);
-            applyNmsPlayerListName(player, playerHandle);
-        } catch (Exception ignored) {
-            // Bukkit scoreboard fallback still handles the visible nametag.
-        }
-        ensurePlayerListEntry(player);
         applyScoreboardFallback(player);
         syncEquipment(player);
     }
@@ -920,113 +1007,10 @@ public final class BuildFfaIntegration {
         syncBotHealth(player);
     }
 
-    private void sendPlayerInfoPacket(Player player, String actionName) throws Exception {
-        Object packet = createPlayerInfoPacket(player, actionName);
-        Class<?> packetBase = Class.forName(getNmsPackage() + ".Packet");
-        for (Player viewer : Bukkit.getOnlinePlayers()) {
-            if (shouldSendPlayerInfo(player, viewer, actionName)) {
-                sendPacket(viewer, packet, packetBase);
-            }
-        }
-    }
-
-    private void sendPlayerInfoPacket(Player player, Player viewer, String actionName) throws Exception {
-        if (viewer == null || !viewer.isOnline() || !shouldSendPlayerInfo(player, viewer, actionName)) {
-            return;
-        }
-        Object packet = createPlayerInfoPacket(player, actionName);
-        Class<?> packetBase = Class.forName(getNmsPackage() + ".Packet");
-        sendPacket(viewer, packet, packetBase);
-    }
-
-    private Object createPlayerInfoPacket(Player player, String actionName) throws Exception {
-        Object playerHandle = player.getClass().getMethod("getHandle").invoke(player);
-        applyNmsPlayerListName(player, playerHandle);
-        String nms = getNmsPackage();
-        Class<?> entityPlayerClass = Class.forName(nms + ".EntityPlayer");
-        Class<?> packetClass = Class.forName(nms + ".PacketPlayOutPlayerInfo");
-        Class<?> actionClass = Class.forName(nms + ".PacketPlayOutPlayerInfo$EnumPlayerInfoAction");
-        Object action = Enum.valueOf((Class<Enum>) actionClass.asSubclass(Enum.class), actionName);
-        Object playersArray = Array.newInstance(entityPlayerClass, 1);
-        Array.set(playersArray, 0, playerHandle);
-        Constructor<?> constructor = packetClass.getConstructor(actionClass, playersArray.getClass());
-        return constructor.newInstance(action, playersArray);
-    }
-
-    private void applyNmsPlayerListName(Player player, Object playerHandle) {
-        try {
-            String nms = getNmsPackage();
-            Class<?> chatComponentText = Class.forName(nms + ".ChatComponentText");
-            Object component = chatComponentText.getConstructor(String.class).newInstance(getFormattedTabName(player));
-            Field field = findField(playerHandle.getClass(), "listName");
-            if (field != null) {
-                field.setAccessible(true);
-                field.set(playerHandle, component);
-            }
-        } catch (Exception ignored) {
-            // Bukkit/TAB formatting still handles the visible name if this field is not present.
-        }
-        applyNmsPing(player, playerHandle);
-    }
-
-    private void applyNmsPing(Player player, Object playerHandle) {
-        if (player == null || playerHandle == null) {
-            return;
-        }
-        try {
-            Field field = findField(playerHandle.getClass(), "ping");
-            if (field == null) {
-                return;
-            }
-            field.setAccessible(true);
-            field.setInt(playerHandle, getTabPing(player));
-        } catch (Exception ignored) {
-            // Some forks rename the field; the real ping is harmless as fallback.
-        }
-    }
-
-    private int getTabPing(Player player) {
-        int min = Math.max(0, plugin.getConfig().getInt("fight.tab.ping.min", 5));
-        int max = Math.max(min, plugin.getConfig().getInt("fight.tab.ping.max", 40));
-        int spread = Math.max(1, max - min + 1);
-        int hash = player.getUniqueId() == null ? player.getName().hashCode() : player.getUniqueId().hashCode();
-        return min + Math.abs(hash % spread);
-    }
-
-    private Field findField(Class<?> type, String name) {
-        Class<?> current = type;
-        while (current != null) {
-            try {
-                return current.getDeclaredField(name);
-            } catch (NoSuchFieldException ignored) {
-                current = current.getSuperclass();
-            }
-        }
-        return null;
-    }
-
-    private String getFormattedTabName(Player player) {
-        String prefix = ChatColor.translateAlternateColorCodes('&',
-                plugin.getConfig().getString("fight.tab.tablist-prefix", "&7"));
-        String suffix = ChatColor.translateAlternateColorCodes('&',
-                plugin.getConfig().getString("fight.tab.tablist-suffix", "&7 [0]"));
-        return prefix + player.getName() + suffix;
-    }
-
     private void sendPacket(Player viewer, Object packet, Class<?> packetBase) throws Exception {
         Object viewerHandle = viewer.getClass().getMethod("getHandle").invoke(viewer);
         Object connection = viewerHandle.getClass().getField("playerConnection").get(viewerHandle);
         connection.getClass().getMethod("sendPacket", packetBase).invoke(connection, packet);
-    }
-
-    private boolean shouldSendPlayerInfo(Player player, Player viewer, String actionName) {
-        if (viewer == null || !viewer.isOnline() || CitizensAPI.getNPCRegistry().isNPC(viewer)) {
-            return false;
-        }
-        if ("REMOVE_PLAYER".equalsIgnoreCase(actionName)) {
-            return true;
-        }
-        return shouldSendVisiblePacket(player, viewer);
     }
 
     private boolean shouldSendVisiblePacket(Player player, Player viewer) {
@@ -1050,19 +1034,6 @@ public final class BuildFfaIntegration {
 
     private String getCraftBukkitPackage() {
         return "org.bukkit.craftbukkit." + getServerVersion();
-    }
-
-    private void removeFromPlayerList(Player player) {
-        if (player == null || !player.isValid()) {
-            return;
-        }
-        try {
-            sendPlayerInfoPacket(player, "REMOVE_PLAYER");
-        } catch (Exception ex) {
-            if (plugin.getConfig().getBoolean("fight.tab.debug", false)) {
-                plugin.getLogger().warning("TAB player-list hide failed: " + ex.getMessage());
-            }
-        }
     }
 
     public void sendJoinMessage(Player player) {

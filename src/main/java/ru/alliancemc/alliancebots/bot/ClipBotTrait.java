@@ -1,12 +1,15 @@
 package ru.alliancemc.alliancebots.bot;
 
 import java.util.UUID;
+import net.citizensnpcs.api.npc.NPC;
 import net.citizensnpcs.api.exception.NPCLoadException;
 import net.citizensnpcs.api.persistence.Persist;
 import net.citizensnpcs.api.trait.Trait;
+import net.citizensnpcs.api.trait.trait.Spawned;
 import net.citizensnpcs.api.trait.TraitName;
 import net.citizensnpcs.api.util.DataKey;
 import org.bukkit.Bukkit;
+import org.bukkit.Color;
 import org.bukkit.Difficulty;
 import org.bukkit.GameMode;
 import org.bukkit.Location;
@@ -17,6 +20,9 @@ import org.bukkit.entity.LivingEntity;
 import org.bukkit.entity.Player;
 import org.bukkit.event.entity.EntityRegainHealthEvent;
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.PlayerInventory;
+import org.bukkit.inventory.meta.LeatherArmorMeta;
+import org.bukkit.inventory.meta.ItemMeta;
 import org.bukkit.metadata.FixedMetadataValue;
 import ru.alliancemc.alliancebots.AllianceBotsPlugin;
 import ru.alliancemc.alliancebots.api.event.ClipBotStartEvent;
@@ -27,22 +33,24 @@ import ru.alliancemc.alliancebots.api.event.ClipBotTargetChangeEvent;
 public class ClipBotTrait extends Trait {
     @Persist("target-uuid")
     private UUID targetUuid;
-    @Persist("enabled")
     private boolean running;
     @Persist("attack-other-bots")
     private boolean attackOtherBots;
     @Persist("target-locked")
     private boolean targetLocked;
+    @Persist("armor-color")
+    private String armorColorName;
 
     private BotSettings settings;
     private BotState state = BotState.IDLE;
-    private BotMode mode = BotMode.CLIP;
+    private boolean retired;
     private BotDifficulty difficulty = BotDifficulty.MEDIUM;
     private boolean debug;
     private Location spawnLocation;
     private UUID lastDamagerUuid;
     private long lastDamagerMillis;
     private boolean deathInProgress;
+    private boolean resumeAfterShutdown;
     private int ffaSyncTicks;
     private int ffaAppearanceSyncTicks;
     private int ffaPassiveHealTicks;
@@ -51,7 +59,9 @@ public class ClipBotTrait extends Trait {
     private boolean removed;
     private int lifecycleGeneration;
     private String lastFfaSpawnSignature;
-    private ClipBotController clipController;
+    private Player collisionConfiguredPlayer;
+    private boolean collisionsDisabledForConfiguredPlayer;
+    private final BotInventory botInventory = new BotInventory();
     private FightBotController fightController;
 
     public ClipBotTrait() {
@@ -60,6 +70,7 @@ public class ClipBotTrait extends Trait {
 
     @Override
     public void onAttach() {
+        if (retired) return;
         removed = false;
         ensureReady();
         configureNpcMetadata();
@@ -74,8 +85,16 @@ public class ClipBotTrait extends Trait {
 
     @Override
     public void onSpawn() {
+        if (retired) {
+            hideRetiredNpc();
+            return;
+        }
         configureNpcMetadata();
         applyLoadout();
+        collisionConfiguredPlayer = null;
+        if (npc != null && npc.getEntity() instanceof Player) {
+            configureEntityCollisions((Player) npc.getEntity());
+        }
     }
 
     @Override
@@ -85,6 +104,9 @@ public class ClipBotTrait extends Trait {
         AllianceBotsPlugin plugin = AllianceBotsPlugin.getInstance();
         if (plugin != null && plugin.getBotManager() != null) {
             plugin.getBotManager().unregister(this);
+        }
+        if (plugin != null && plugin.getBotInventoryGui() != null && npc != null) {
+            plugin.getBotInventoryGui().closeForBot(npc.getId());
         }
         stop(false);
     }
@@ -101,14 +123,21 @@ public class ClipBotTrait extends Trait {
             }
         }
         running = key.getBoolean("enabled", false);
-        mode = BotMode.parse(key.getString("mode", "CLIP"));
+        // Missing mode in legacy Citizens data meant a training NPC.
+        retired = !"FIGHT".equalsIgnoreCase(key.getString("mode", ""));
+        if (retired) {
+            running = false;
+            AllianceBotsPlugin.getInstance().getBotManager().unregister(this);
+            hideRetiredNpc();
+        }
         difficulty = BotDifficulty.parse(key.getString("difficulty", "MEDIUM"));
         debug = key.getBoolean("debug", false);
         attackOtherBots = key.getBoolean("attack-other-bots", false);
         targetLocked = key.getBoolean("target-locked", false);
+        armorColorName = normalizeArmorColorName(key.getString("armor-color", ""));
         spawnLocation = loadLocation(key.getRelative("spawn"));
-        settings.load(key.getRelative("settings"), getDefaultSettings());
-        applyModeDefaults(false);
+        applyFightDefaults();
+        settings.load(key.getRelative("settings"), settings.copy());
         state = running ? BotState.CHASE : BotState.IDLE;
     }
 
@@ -116,49 +145,74 @@ public class ClipBotTrait extends Trait {
     public void save(DataKey key) {
         ensureSettings();
         key.setString("target-uuid", targetUuid == null ? "" : targetUuid.toString());
-        key.setBoolean("enabled", running);
-        key.setString("mode", mode.name());
+        key.setBoolean("enabled", !retired && (resumeAfterShutdown || running || (deathInProgress && settings.isAutoRespawn())));
+        key.setString("mode", retired ? "RETIRED" : "FIGHT");
         key.setString("difficulty", difficulty.name());
         key.setBoolean("debug", debug);
         key.setBoolean("attack-other-bots", attackOtherBots);
         key.setBoolean("target-locked", targetLocked);
+        key.setString("armor-color", armorColorName == null ? "" : armorColorName);
         saveLocation(key.getRelative("spawn"), spawnLocation);
         settings.save(key.getRelative("settings"));
     }
 
+    private void hideRetiredNpc() {
+        Bukkit.getScheduler().runTask(AllianceBotsPlugin.getInstance(), () -> {
+            if (!retired || removed || npc == null) return;
+            if (npc.isSpawned()) npc.despawn();
+            npc.getOrAddTrait(Spawned.class).setSpawned(false);
+        });
+    }
+
+    public boolean isRetired() {
+        return retired;
+    }
+
     public void tick(long tick) {
-        ensureReady();
-        if (mode == BotMode.FIGHT) {
-            syncFfaState();
-            if (checkFfaVoidDeath()) {
-                return;
-            }
-            fightController.tick(tick);
-        } else {
-            clipController.tick(tick);
+        if (removed || retired || !running || npc == null) return;
+        // A saved NPC may point to an unloaded chunk on a previous rotation.
+        if (!npc.isSpawned()) {
+            if (!deathInProgress && tick % 100 == 0) respawn();
+            return;
         }
+        ensureReady();
+        syncFfaState();
+        if (!npc.isSpawned() || npc.getEntity() == null) return;
+        if (!AllianceBotsPlugin.getInstance().getBuildFfaIntegration().isFfaWorld(npc.getEntity().getWorld())) {
+            stop(false);
+            return;
+        }
+        if (checkFfaVoidDeath()) {
+            return;
+        }
+        fightController.tick(tick);
     }
 
     public void start() {
-        if (removed || running) {
+        if (retired || removed || running) {
             return;
         }
-        if (mode == BotMode.FIGHT) {
-            updateFfaSpawn(true);
-            if (npc != null && !npc.isSpawned() && spawnLocation != null) {
-                respawn();
-                if (running) {
-                    announceFfaJoin();
-                    Bukkit.getPluginManager().callEvent(new ClipBotStartEvent(this));
-                }
-                return;
+        updateFfaSpawn(true);
+        if (npc == null) return;
+        if (!npc.isSpawned()) {
+            respawn();
+            if (running) {
+                announceFfaJoin();
+                Bukkit.getPluginManager().callEvent(new ClipBotStartEvent(this));
             }
+            return;
         }
+        if (!AllianceBotsPlugin.getInstance().getBuildFfaIntegration().isFfaWorld(npc.getEntity().getWorld())) return;
         running = true;
         state = BotState.CHASE;
         beginInitialSpawnExit();
         announceFfaJoin();
         Bukkit.getPluginManager().callEvent(new ClipBotStartEvent(this));
+    }
+
+    void shutdown() {
+        resumeAfterShutdown = running || (deathInProgress && settings.isAutoRespawn());
+        stop(false);
     }
 
     public void stop(boolean notify) {
@@ -169,9 +223,6 @@ public class ClipBotTrait extends Trait {
         }
         running = false;
         state = BotState.IDLE;
-        if (clipController != null) {
-            clipController.stop();
-        }
         if (fightController != null) {
             fightController.stop();
         }
@@ -197,16 +248,12 @@ public class ClipBotTrait extends Trait {
             lastDamagerUuid = damager.getUniqueId();
             lastDamagerMillis = System.currentTimeMillis();
         }
-        if (mode == BotMode.FIGHT) {
-            fightController.enterKnockback(damager);
-        } else {
-            clipController.enterKnockback(damager);
-        }
+        fightController.enterKnockback(damager);
     }
 
     public boolean handleFatalDamage(double damage) {
         ensureReady();
-        if (mode != BotMode.FIGHT || npc == null || !npc.isSpawned() || !(npc.getEntity() instanceof Player)) {
+        if (npc == null || !npc.isSpawned() || !(npc.getEntity() instanceof Player)) {
             return false;
         }
         if (settings.isInvulnerable()) {
@@ -226,7 +273,7 @@ public class ClipBotTrait extends Trait {
 
     public boolean handleVanillaDeath(Player deadPlayer) {
         ensureReady();
-        if (mode != BotMode.FIGHT || deadPlayer == null || npc == null) {
+        if (deadPlayer == null || npc == null) {
             return false;
         }
         Player killer = deadPlayer.getKiller();
@@ -263,7 +310,11 @@ public class ClipBotTrait extends Trait {
             lastDamagerUuid = null;
             return null;
         }
-        return Bukkit.getPlayer(lastDamagerUuid);
+        Player player = Bukkit.getPlayer(lastDamagerUuid);
+        if (player != null) return player;
+        NPC damager = net.citizensnpcs.api.CitizensAPI.getNPCRegistry().getByUniqueId(lastDamagerUuid);
+        return damager != null && damager.isSpawned() && damager.getEntity() instanceof Player
+                ? (Player) damager.getEntity() : null;
     }
 
     private void killAndRespawn(Player botPlayer, Player killer) {
@@ -271,6 +322,10 @@ public class ClipBotTrait extends Trait {
             return;
         }
         deathInProgress = true;
+        AllianceBotsPlugin plugin = AllianceBotsPlugin.getInstance();
+        if (plugin != null && plugin.getBotInventoryGui() != null && npc != null) {
+            plugin.getBotInventoryGui().closeForBot(npc.getId());
+        }
         AllianceBotsPlugin.getInstance().getBuildFfaIntegration().syncBotHealth(botPlayer);
         if (killer != null) {
             boolean recorded = AllianceBotsPlugin.getInstance().getBuildFfaIntegration().recordBotKilledByPlayer(
@@ -307,11 +362,33 @@ public class ClipBotTrait extends Trait {
     }
 
     public boolean isRunning() {
-        return running;
+        return !retired && running;
+    }
+
+    public BotInventory getBotInventory() {
+        return botInventory;
+    }
+
+    public void syncBotInventory(Player player) {
+        botInventory.capture(player);
+        AllianceBotsPlugin plugin = AllianceBotsPlugin.getInstance();
+        if (plugin != null) {
+            plugin.getBuildFfaIntegration().syncHeldItem(this);
+        }
+        if (plugin != null && plugin.getBotInventoryGui() != null) {
+            plugin.getBotInventoryGui().syncFromBot(this);
+        }
+    }
+
+    public void syncHeldItem() {
+        AllianceBotsPlugin plugin = AllianceBotsPlugin.getInstance();
+        if (plugin != null) {
+            plugin.getBuildFfaIntegration().syncHeldItem(this);
+        }
     }
 
     public boolean isBuildFfaOnlineLikePlayer() {
-        return !removed && mode == BotMode.FIGHT && (running || deathInProgress);
+        return !retired && !removed && (deathInProgress || (running && npc != null && npc.isSpawned()));
     }
 
     public void markRemoved() {
@@ -336,26 +413,14 @@ public class ClipBotTrait extends Trait {
         this.state = state == null ? BotState.IDLE : state;
     }
 
-    public BotMode getMode() {
-        return mode;
-    }
-
-    public void setMode(BotMode mode) {
-        this.mode = mode == null ? BotMode.CLIP : mode;
-        applyModeDefaults(true);
-        if (this.mode == BotMode.FIGHT) {
-            updateFfaSpawn(true);
-        }
-        applyLoadout();
-    }
-
     public BotDifficulty getDifficulty() {
         return difficulty;
     }
 
     public void setDifficulty(BotDifficulty difficulty) {
+        ensureSettings();
         this.difficulty = difficulty == null ? BotDifficulty.MEDIUM : difficulty;
-        applyModeDefaults(true);
+        applyFightDefaults();
     }
 
     public boolean isDebug() {
@@ -382,6 +447,30 @@ public class ClipBotTrait extends Trait {
         this.targetLocked = targetLocked;
     }
 
+    public String getArmorColorName() {
+        return armorColorName;
+    }
+
+    public void setArmorColorName(String armorColorName) {
+        this.armorColorName = normalizeArmorColorName(armorColorName);
+        if (npc != null && npc.isSpawned() && npc.getEntity() instanceof Player) {
+            Player player = (Player) npc.getEntity();
+            applyArmorColorOverride(player);
+            syncBotInventory(player);
+            AllianceBotsPlugin plugin = AllianceBotsPlugin.getInstance();
+            if (plugin != null) {
+                plugin.getBuildFfaIntegration().refreshBotAppearance(player);
+            }
+        }
+    }
+
+    public boolean isSameArmorTeam(ClipBotTrait other) {
+        return other != null
+                && armorColorName != null
+                && other.armorColorName != null
+                && armorColorName.equalsIgnoreCase(other.armorColorName);
+    }
+
     public Location getSpawnLocation() {
         return spawnLocation == null ? null : spawnLocation.clone();
     }
@@ -392,23 +481,28 @@ public class ClipBotTrait extends Trait {
 
     public void respawn() {
         ensureReady();
-        if (removed || npc == null) {
+        if (retired || removed || npc == null) {
             return;
         }
-        if (mode == BotMode.FIGHT) {
-            updateFfaSpawn(false);
-        }
+        updateFfaSpawn(false);
         Location location = spawnLocation;
         if (location == null && npc != null) {
             location = npc.getStoredLocation();
         }
-        if (location == null) {
+        if (location == null || !AllianceBotsPlugin.getInstance().getBuildFfaIntegration().isFfaWorld(location.getWorld())) {
+            deathInProgress = false;
             return;
         }
+        // Citizens defers spawning on unloaded chunks until a player visits.
+        location.getWorld().loadChunk(location.getBlockX() >> 4, location.getBlockZ() >> 4);
         if (npc.isSpawned()) {
             npc.teleport(location, org.bukkit.event.player.PlayerTeleportEvent.TeleportCause.PLUGIN);
         } else {
-            npc.spawn(location);
+            if (!npc.spawn(location)) {
+                running = running || deathInProgress;
+                deathInProgress = false;
+                return;
+            }
         }
         if (npc.getEntity() instanceof LivingEntity) {
             LivingEntity living = (LivingEntity) npc.getEntity();
@@ -429,7 +523,7 @@ public class ClipBotTrait extends Trait {
     }
 
     public boolean isInitialSpawnExitActive() {
-        return mode == BotMode.FIGHT && initialSpawnExitTicks > 0;
+        return initialSpawnExitTicks > 0;
     }
 
     public void tickInitialSpawnExit() {
@@ -440,7 +534,7 @@ public class ClipBotTrait extends Trait {
 
     private void beginInitialSpawnExit() {
         AllianceBotsPlugin plugin = AllianceBotsPlugin.getInstance();
-        if (mode != BotMode.FIGHT || plugin == null) {
+        if (plugin == null) {
             initialSpawnExitTicks = 0;
             return;
         }
@@ -463,7 +557,7 @@ public class ClipBotTrait extends Trait {
     }
 
     private void announceFfaJoin() {
-        if (ffaJoinAnnounced || mode != BotMode.FIGHT || npc == null || !npc.isSpawned()
+        if (ffaJoinAnnounced || npc == null || !npc.isSpawned()
                 || !(npc.getEntity() instanceof Player)) {
             return;
         }
@@ -485,11 +579,13 @@ public class ClipBotTrait extends Trait {
         if (plugin == null) {
             return;
         }
+        configureEntityCollisions(player);
         Location currentSpawn = plugin.getBuildFfaIntegration().getCurrentSpawn();
         if (currentSpawn != null && currentSpawn.getWorld() != null
                 && plugin.getConfig().getBoolean("fight.ffa.follow-current-map-spawn", true)
                 && !deathInProgress
                 && shouldTeleportToCurrentFfaSpawn(player, currentSpawn, spawnChanged, plugin)) {
+            currentSpawn.getWorld().loadChunk(currentSpawn.getBlockX() >> 4, currentSpawn.getBlockZ() >> 4);
             npc.teleport(currentSpawn, org.bukkit.event.player.PlayerTeleportEvent.TeleportCause.PLUGIN);
             applyLoadout();
         }
@@ -500,6 +596,22 @@ public class ClipBotTrait extends Trait {
         }
         ffaSyncTicks = Math.max(1, plugin.getConfig().getInt("fight.ffa.sync-interval-ticks", 5));
         plugin.getBuildFfaIntegration().syncBotHealth(player);
+    }
+
+    private void configureEntityCollisions(Player player) {
+        AllianceBotsPlugin plugin = AllianceBotsPlugin.getInstance();
+        if (player == null || plugin == null) {
+            return;
+        }
+        boolean disableCollisions = plugin.getConfig()
+                .getBoolean("fight.navigation.disable-entity-collisions", true);
+        if (collisionConfiguredPlayer == player
+                && collisionsDisabledForConfiguredPlayer == disableCollisions) {
+            return;
+        }
+        EntityCollisionSupport.setEntityCollisions(player, !disableCollisions);
+        collisionConfiguredPlayer = player;
+        collisionsDisabledForConfiguredPlayer = disableCollisions;
     }
 
     private void refreshFfaAppearance(Player player, AllianceBotsPlugin plugin) {
@@ -539,6 +651,7 @@ public class ClipBotTrait extends Trait {
         lastFfaSpawnSignature = signature;
         spawnLocation = currentSpawn.clone();
         if (teleportIfSpawned && npc != null && npc.isSpawned()) {
+            currentSpawn.getWorld().loadChunk(currentSpawn.getBlockX() >> 4, currentSpawn.getBlockZ() >> 4);
             npc.teleport(currentSpawn, org.bukkit.event.player.PlayerTeleportEvent.TeleportCause.PLUGIN);
         }
         return changed;
@@ -614,9 +727,6 @@ public class ClipBotTrait extends Trait {
 
     private void ensureReady() {
         ensureSettings();
-        if (clipController == null) {
-            clipController = new ClipBotController(this);
-        }
         if (fightController == null) {
             fightController = new FightBotController(this);
         }
@@ -626,11 +736,12 @@ public class ClipBotTrait extends Trait {
         if (npc == null) {
             return;
         }
-        npc.data().setPersistent(net.citizensnpcs.api.npc.NPC.Metadata.REMOVE_FROM_PLAYERLIST, false);
-        npc.data().setPersistent("removefromtablist", false);
-        npc.data().setPersistent("removefromplayerlist", false);
-        npc.data().set("removefromtablist", false);
-        npc.data().set("removefromplayerlist", false);
+        npc.data().set(net.citizensnpcs.api.npc.NPC.Metadata.KEEP_CHUNK_LOADED, true);
+        npc.data().setPersistent(net.citizensnpcs.api.npc.NPC.Metadata.REMOVE_FROM_PLAYERLIST, true);
+        npc.data().setPersistent("removefromtablist", true);
+        npc.data().setPersistent("removefromplayerlist", true);
+        npc.data().set("removefromtablist", true);
+        npc.data().set("removefromplayerlist", true);
         npc.data().set(net.citizensnpcs.api.npc.NPC.Metadata.NAMEPLATE_VISIBLE, true);
         npc.data().set("nameplate-visible", true);
         AllianceBotsPlugin plugin = AllianceBotsPlugin.getInstance();
@@ -657,24 +768,13 @@ public class ClipBotTrait extends Trait {
         player.setMetadata("AllianceBotsNPC", new FixedMetadataValue(plugin, true));
         player.setMetadata("NPC", new FixedMetadataValue(plugin, true));
         player.setMetadata("CitizensNPC", new FixedMetadataValue(plugin, true));
-        String suffix = org.bukkit.ChatColor.stripColor(org.bukkit.ChatColor.translateAlternateColorCodes('&',
-                plugin.getConfig().getString("fight.tab.plain-player-list-suffix", " [0]")));
-        String baseName = player.getName();
-        if (baseName.length() + suffix.length() > 16) {
-            baseName = baseName.substring(0, Math.max(1, 16 - suffix.length()));
-        }
-        String listName = baseName + suffix;
-        if (listName.length() > 16) {
-            listName = listName.substring(0, 16);
-        }
-        String coloredListName = org.bukkit.ChatColor.GRAY + listName;
-        player.setPlayerListName(coloredListName.length() <= 16 ? coloredListName : listName);
         player.setDisplayName(org.bukkit.ChatColor.GRAY + player.getName());
     }
 
     private void ensureSettings() {
         if (settings == null) {
             settings = getDefaultSettings();
+            applyFightDefaults();
         }
     }
 
@@ -708,26 +808,97 @@ public class ClipBotTrait extends Trait {
         }
         Player player = (Player) npc.getEntity();
         configurePlayerMetadata(player);
-        if (mode == BotMode.FIGHT) {
-            player.setGameMode(GameMode.SURVIVAL);
-            player.setFoodLevel(20);
-            player.setSaturation(20.0F);
-            player.setExhaustion(0.0F);
-            AllianceBotsPlugin plugin = AllianceBotsPlugin.getInstance();
-            if (plugin != null && plugin.getBuildFfaIntegration().giveDefaultKit(player)) {
-                plugin.getBuildFfaIntegration().syncBotHealth(player);
-                plugin.getBuildFfaIntegration().applyTabIntegration(player);
-                return;
-            }
-        }
-        equipSword();
-    }
-
-    private void applyModeDefaults(boolean resetFightValues) {
-        ensureSettings();
-        if (mode != BotMode.FIGHT || !resetFightValues) {
+        player.setGameMode(GameMode.SURVIVAL);
+        player.setFoodLevel(20);
+        player.setSaturation(20.0F);
+        player.setExhaustion(0.0F);
+        AllianceBotsPlugin plugin = AllianceBotsPlugin.getInstance();
+        if (plugin != null && plugin.getBuildFfaIntegration().giveDefaultKit(player)) {
+            applyArmorColorOverride(player);
+            syncBotInventory(player);
+            plugin.getBuildFfaIntegration().syncBotHealth(player);
+            plugin.getBuildFfaIntegration().applyTabIntegration(player);
+            plugin.getBuildFfaIntegration().refreshBotAppearance(player);
             return;
         }
+        equipSword();
+        syncBotInventory(player);
+    }
+
+    private void applyArmorColorOverride(Player player) {
+        Color color = resolveArmorColor(armorColorName);
+        if (color == null) {
+            return;
+        }
+        PlayerInventory inventory = player.getInventory();
+        inventory.setHelmet(colorLeatherPiece(inventory.getHelmet(), Material.LEATHER_HELMET, color));
+        inventory.setChestplate(colorLeatherPiece(inventory.getChestplate(), Material.LEATHER_CHESTPLATE, color));
+    }
+
+    private ItemStack colorLeatherPiece(ItemStack current, Material fallbackMaterial, Color color) {
+        ItemStack item = current == null || current.getType() == Material.AIR
+                ? new ItemStack(fallbackMaterial)
+                : current.clone();
+        if (!isLeatherArmor(item.getType())) {
+            return item;
+        }
+        ItemMeta meta = item.getItemMeta();
+        if (meta instanceof LeatherArmorMeta) {
+            ((LeatherArmorMeta) meta).setColor(color);
+            item.setItemMeta(meta);
+        }
+        return item;
+    }
+
+    private boolean isLeatherArmor(Material material) {
+        return material == Material.LEATHER_HELMET
+                || material == Material.LEATHER_CHESTPLATE
+                || material == Material.LEATHER_LEGGINGS
+                || material == Material.LEATHER_BOOTS;
+    }
+
+    private String normalizeArmorColorName(String value) {
+        if (value == null) {
+            return null;
+        }
+        String normalized = value.trim().toLowerCase(java.util.Locale.ENGLISH);
+        if (normalized.length() == 0 || "none".equals(normalized) || "default".equals(normalized)
+                || "обычно".equals(normalized) || "обычная".equals(normalized)) {
+            return null;
+        }
+        if ("красный".equals(normalized) || "красная".equals(normalized) || "red".equals(normalized)) {
+            return "red";
+        }
+        if ("синий".equals(normalized) || "синяя".equals(normalized) || "blue".equals(normalized)) {
+            return "blue";
+        }
+        if ("green".equals(normalized) || "зелёный".equals(normalized) || "зеленый".equals(normalized)) {
+            return "green";
+        }
+        if ("yellow".equals(normalized) || "жёлтый".equals(normalized) || "желтый".equals(normalized)) {
+            return "yellow";
+        }
+        return null;
+    }
+
+    private Color resolveArmorColor(String value) {
+        String normalized = normalizeArmorColorName(value);
+        if ("red".equals(normalized)) {
+            return Color.fromRGB(255, 0, 0);
+        }
+        if ("blue".equals(normalized)) {
+            return Color.fromRGB(45, 105, 255);
+        }
+        if ("green".equals(normalized)) {
+            return Color.fromRGB(85, 255, 85);
+        }
+        if ("yellow".equals(normalized)) {
+            return Color.fromRGB(255, 220, 45);
+        }
+        return null;
+    }
+
+    private void applyFightDefaults() {
         AllianceBotsPlugin plugin = AllianceBotsPlugin.getInstance();
         if (plugin == null) {
             return;
@@ -735,11 +906,9 @@ public class ClipBotTrait extends Trait {
         String base = "fight.";
         settings.setDetectRange(plugin.getConfig().getDouble(base + "detect-range", 24.0));
         settings.setSwingRange(plugin.getConfig().getDouble(base + "swing-range", 4.0));
-        settings.setDamage(plugin.getConfig().getDouble(base + "damage", 1.0));
         settings.setMovementSpeed(plugin.getConfig().getDouble(base + "movement-speed", settings.getMovementSpeed()));
         settings.setPreferredDistance(plugin.getConfig().getDouble(base + "preferred-distance", 2.4));
         settings.setTooCloseDistance(plugin.getConfig().getDouble(base + "too-close-distance", 1.2));
-        settings.setStopDistance(settings.getTooCloseDistance());
         settings.setInvulnerable(plugin.getConfig().getBoolean(base + "health.invulnerable", false));
         settings.setMaximumHealth(plugin.getConfig().getDouble(base + "health.maximum", 20.0));
 

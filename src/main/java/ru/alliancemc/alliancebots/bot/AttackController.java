@@ -22,11 +22,13 @@ import ru.alliancemc.alliancebots.api.event.ClipBotAttackEvent;
 
 public final class AttackController {
     private final ClipBotTrait bot;
+    private final LineOfSightService lineOfSightService;
     private final Random random = new Random();
     private long nextSwingTick;
 
     public AttackController(ClipBotTrait bot) {
         this.bot = bot;
+        this.lineOfSightService = new StrictLineOfSightService();
     }
 
     public boolean tryAttack(Player target, long tick) {
@@ -38,9 +40,15 @@ public final class AttackController {
         if (isProtectedFightAttack(attacker, target)) {
             return false;
         }
+        if (BlockCollisionResolver.isInsideCollision(attacker)) {
+            return false;
+        }
         double distanceSquared = entity.getLocation().distanceSquared(target.getLocation());
         double swingRange = bot.getSettings().getSwingRange();
         if (distanceSquared > swingRange * swingRange) {
+            return false;
+        }
+        if (bot.getSettings().isRequireLineOfSight() && !hasStrictLineOfSight(attacker, target)) {
             return false;
         }
         if (tick < nextSwingTick) {
@@ -51,25 +59,16 @@ public final class AttackController {
 
         double hitRange = bot.getSettings().getHitRange();
         if (distanceSquared <= hitRange * hitRange && canHit(target)) {
-            ClipBotAttackEvent event = new ClipBotAttackEvent(bot, target, getAttackDamage((Player) entity));
+            ClipBotAttackEvent event = new ClipBotAttackEvent(bot, target, getAttackDamage());
             Bukkit.getPluginManager().callEvent(event);
             if (!event.isCancelled() && event.getDamage() > 0.0) {
                 double healthBefore = target.getHealth();
                 int noDamageTicksBefore = target.getNoDamageTicks();
-                double expectedFinalDamage = getExpectedFinalDamage(event.getDamage(), target);
-                rememberBotDamage(attacker, target);
                 performPlayerAttack(attacker, target);
                 boolean damaged = didDamageApply(target, healthBefore, noDamageTicksBefore);
-                boolean canForceThisTick = !bot.getSettings().isRespectNoDamageTicks() || noDamageTicksBefore <= 0;
-                if (!damaged && canForceThisTick && canForceFallbackDamage(attacker, target)) {
-                    target.damage(event.getDamage(), attacker);
-                    damaged = didDamageApply(target, healthBefore, noDamageTicksBefore);
-                    debugFallbackDamage(target, event.getDamage(), damaged);
-                }
-                damaged = topUpWeakDamage(attacker, target, healthBefore, expectedFinalDamage, canForceThisTick) || damaged;
                 if (damaged && (target.isDead() || target.getHealth() <= 0.0D)) {
                     AllianceBotsPlugin plugin = AllianceBotsPlugin.getInstance();
-                    if (plugin != null && bot.getMode() == BotMode.FIGHT) {
+                    if (plugin != null) {
                         plugin.getBuildFfaIntegration().healLikeBuildFfa(attacker);
                     }
                 }
@@ -95,6 +94,9 @@ public final class AttackController {
         if (!(entity instanceof LivingEntity)) {
             return false;
         }
+        if (entity instanceof Player && BlockCollisionResolver.isInsideCollision((Player) entity)) {
+            return false;
+        }
         if ((!CitizensAPI.getNPCRegistry().isNPC(target) && !target.isOnline()) || target.isDead()) {
             return false;
         }
@@ -104,34 +106,34 @@ public final class AttackController {
         if (!target.getWorld().equals(entity.getWorld())) {
             return false;
         }
+        if (CitizensAPI.getNPCRegistry().isNPC(target)) {
+            NPC targetNpc = CitizensAPI.getNPCRegistry().getNPC(target);
+            if (targetNpc != null && targetNpc.hasTrait(ClipBotTrait.class)
+                    && bot.isSameArmorTeam(targetNpc.getTrait(ClipBotTrait.class))) {
+                return false;
+            }
+        }
         LivingEntity attacker = (LivingEntity) entity;
         AllianceBotsPlugin plugin = AllianceBotsPlugin.getInstance();
         if (plugin != null && !CitizensAPI.getNPCRegistry().isNPC(target)
                 && plugin.getBuildFfaIntegration().isVanished(target)) {
             return false;
         }
-        if (bot.getMode() == BotMode.FIGHT && plugin != null && entity instanceof Player) {
+        if (plugin != null && entity instanceof Player) {
             if (plugin.getBuildFfaIntegration().isPlayerInSpawn((Player) entity)
                     || plugin.getBuildFfaIntegration().isPlayerInSpawn(target)) {
                 return false;
             }
         }
-        if (bot.getSettings().isRequireLineOfSight() && !hasStrictLineOfSight(attacker, target)) {
-            return false;
-        }
-        return bot.getMode() == BotMode.FIGHT || isFacing(attacker, target);
+        return !bot.getSettings().isRequireLineOfSight() || hasStrictLineOfSight(attacker, target);
     }
 
-    private double getAttackDamage(Player attacker) {
-        double configured = bot.getSettings().getDamage();
-        if (bot.getMode() != BotMode.FIGHT) {
-            return configured;
-        }
-        return Math.max(configured, getWeaponDamage(attacker.getItemInHand()));
+    private double getAttackDamage() {
+        return getWeaponDamage(bot.getBotInventory().getSelectedItem());
     }
 
     private void performPlayerAttack(Player attacker, Player target) {
-        double attackDamage = getBaseAttackDamage(attacker);
+        double attackDamage = getAttackDamage();
         try {
             Object attackerHandle = getHandle(attacker);
             Object targetHandle = getHandle(target);
@@ -150,9 +152,10 @@ public final class AttackController {
                 return;
             }
         } catch (Exception ignored) {
-            // Fall back to Bukkit damage if the server implementation is not NMS-compatible.
+            return;
         }
-        target.damage(getAttackDamage(attacker), attacker);
+        // This is used only when the server does not expose the NMS player attack method.
+        target.damage(getAttackDamage(), attacker);
     }
 
     private boolean didDamageApply(Player target, double healthBefore, int noDamageTicksBefore) {
@@ -162,160 +165,13 @@ public final class AttackController {
 
     private boolean isProtectedFightAttack(Player attacker, Player target) {
         AllianceBotsPlugin plugin = AllianceBotsPlugin.getInstance();
-        return bot.getMode() == BotMode.FIGHT && plugin != null
+        return plugin != null
                 && (plugin.getBuildFfaIntegration().isPlayerInSpawn(attacker)
                 || plugin.getBuildFfaIntegration().isPlayerInSpawn(target));
     }
 
-    private boolean topUpWeakDamage(Player attacker, Player target, double healthBefore, double expectedFinalDamage, boolean canForceThisTick) {
-        AllianceBotsPlugin plugin = AllianceBotsPlugin.getInstance();
-        if (plugin == null || !plugin.getConfig().getBoolean("fight.damage-top-up.enabled", true)) {
-            return false;
-        }
-        if (!canForceThisTick || !canForceFallbackDamage(attacker, target) || target.isDead()) {
-            return false;
-        }
-        double actualDamage = Math.max(0.0D, healthBefore - target.getHealth());
-        double minimumRatio = plugin.getConfig().getDouble("fight.damage-top-up.minimum-ratio", 0.85D);
-        double minimumDamage = expectedFinalDamage * Math.max(0.0D, Math.min(1.0D, minimumRatio));
-        if (actualDamage + 0.001D >= minimumDamage) {
-            debugDamageResult(target, actualDamage, expectedFinalDamage, false);
-            return actualDamage > 0.0D;
-        }
-        double targetHealth = Math.max(0.0D, healthBefore - expectedFinalDamage);
-        if (targetHealth <= 0.0D && handleBotFatalTopUp(attacker, target)) {
-            debugDamageResult(target, healthBefore, expectedFinalDamage, true);
-            return true;
-        }
-        if (targetHealth < target.getHealth()) {
-            target.setHealth(targetHealth);
-        }
-        debugDamageResult(target, healthBefore - target.getHealth(), expectedFinalDamage, true);
-        return target.isDead() || target.getHealth() < healthBefore;
-    }
-
-    private void rememberBotDamage(Player attacker, Player target) {
-        NPC npc = CitizensAPI.getNPCRegistry().getNPC(target);
-        if (npc == null || !npc.hasTrait(ClipBotTrait.class)) {
-            return;
-        }
-        npc.getTrait(ClipBotTrait.class).handleDamage(attacker);
-    }
-
-    private boolean handleBotFatalTopUp(Player attacker, Player target) {
-        NPC npc = CitizensAPI.getNPCRegistry().getNPC(target);
-        if (npc == null || !npc.hasTrait(ClipBotTrait.class)) {
-            return false;
-        }
-        ClipBotTrait targetBot = npc.getTrait(ClipBotTrait.class);
-        targetBot.handleDamage(attacker);
-        return targetBot.handleFatalDamage(Math.max(1.0D, target.getHealth()));
-    }
-
-    private double getExpectedFinalDamage(double rawDamage, Player target) {
-        double armorReduction = Math.min(20, getArmorPoints(target)) * 0.04D;
-        return Math.max(0.0D, rawDamage * (1.0D - armorReduction));
-    }
-
-    private int getArmorPoints(Player target) {
-        int points = 0;
-        for (ItemStack armor : target.getInventory().getArmorContents()) {
-            if (armor == null || armor.getType() == Material.AIR) {
-                continue;
-            }
-            points += getArmorPoints(armor.getType());
-        }
-        return points;
-    }
-
-    private int getArmorPoints(Material material) {
-        if (material == Material.LEATHER_HELMET) {
-            return 1;
-        }
-        if (material == Material.GOLD_HELMET || material == Material.CHAINMAIL_HELMET) {
-            return 2;
-        }
-        if (material == Material.IRON_HELMET) {
-            return 2;
-        }
-        if (material == Material.DIAMOND_HELMET) {
-            return 3;
-        }
-        if (material == Material.LEATHER_CHESTPLATE) {
-            return 3;
-        }
-        if (material == Material.GOLD_CHESTPLATE || material == Material.CHAINMAIL_CHESTPLATE) {
-            return 5;
-        }
-        if (material == Material.IRON_CHESTPLATE) {
-            return 6;
-        }
-        if (material == Material.DIAMOND_CHESTPLATE) {
-            return 8;
-        }
-        if (material == Material.LEATHER_LEGGINGS) {
-            return 2;
-        }
-        if (material == Material.GOLD_LEGGINGS) {
-            return 3;
-        }
-        if (material == Material.CHAINMAIL_LEGGINGS) {
-            return 4;
-        }
-        if (material == Material.IRON_LEGGINGS) {
-            return 5;
-        }
-        if (material == Material.DIAMOND_LEGGINGS) {
-            return 6;
-        }
-        if (material == Material.LEATHER_BOOTS || material == Material.GOLD_BOOTS
-                || material == Material.CHAINMAIL_BOOTS) {
-            return 1;
-        }
-        if (material == Material.IRON_BOOTS) {
-            return 2;
-        }
-        if (material == Material.DIAMOND_BOOTS) {
-            return 3;
-        }
-        return 0;
-    }
-
-    private boolean canForceFallbackDamage(Player attacker, Player target) {
-        if (attacker == null || target == null || target.isDead()
-                || (!CitizensAPI.getNPCRegistry().isNPC(target) && !target.isOnline())) {
-            return false;
-        }
-        if (!isDamageableGameMode(target)) {
-            return false;
-        }
-        if (!attacker.getWorld().equals(target.getWorld())) {
-            return false;
-        }
-        AllianceBotsPlugin plugin = AllianceBotsPlugin.getInstance();
-        if (plugin != null && !CitizensAPI.getNPCRegistry().isNPC(target)
-                && plugin.getBuildFfaIntegration().isVanished(target)) {
-            return false;
-        }
-        if (bot.getSettings().isRequireLineOfSight() && !hasStrictLineOfSight(attacker, target)) {
-            return false;
-        }
-        return bot.getMode() != BotMode.FIGHT || plugin == null
-                || (!plugin.getBuildFfaIntegration().isPlayerInSpawn(attacker)
-                && !plugin.getBuildFfaIntegration().isPlayerInSpawn(target));
-    }
-
     private boolean hasStrictLineOfSight(LivingEntity attacker, Player target) {
-        if (attacker == null || target == null || !attacker.getWorld().equals(target.getWorld())) {
-            return false;
-        }
-        if (!attacker.hasLineOfSight(target)) {
-            return false;
-        }
-        Location start = attacker.getEyeLocation();
-        Location head = target.getEyeLocation();
-        Location body = target.getLocation().clone().add(0.0D, target.getEyeHeight() * 0.55D, 0.0D);
-        return hasClearRay(start, head) || hasClearRay(start, body);
+        return lineOfSightService.canSeeTarget(attacker, target);
     }
 
     private boolean hasClearRay(Location start, Location end) {
@@ -361,31 +217,6 @@ public final class AttackController {
 
     private boolean isDamageableGameMode(Player player) {
         return player.getGameMode() == GameMode.SURVIVAL || player.getGameMode() == GameMode.ADVENTURE;
-    }
-
-    private void debugFallbackDamage(Player target, double damage, boolean damaged) {
-        if (!bot.isDebug()) {
-            return;
-        }
-        AllianceBotsPlugin.getInstance().getLogger().info("debug " + bot.getNPC().getName()
-                + " forcedFallbackDamage target=" + target.getName()
-                + " rawDamage=" + damage
-                + " applied=" + damaged
-                + " targetHealth=" + target.getHealth()
-                + " targetNoDamageTicks=" + target.getNoDamageTicks());
-    }
-
-    private void debugDamageResult(Player target, double actualDamage, double expectedFinalDamage, boolean toppedUp) {
-        if (!bot.isDebug()) {
-            return;
-        }
-        AllianceBotsPlugin.getInstance().getLogger().info("debug " + bot.getNPC().getName()
-                + " damageResult target=" + target.getName()
-                + " actualFinalDamage=" + actualDamage
-                + " expectedFinalDamage=" + expectedFinalDamage
-                + " toppedUp=" + toppedUp
-                + " targetHealth=" + target.getHealth()
-                + " targetNoDamageTicks=" + target.getNoDamageTicks());
     }
 
     private Object getHandle(Player player) throws Exception {
@@ -456,13 +287,6 @@ public final class AttackController {
         return null;
     }
 
-    private double getBaseAttackDamage(Player attacker) {
-        double configured = bot.getSettings().getDamage();
-        if (bot.getMode() != BotMode.FIGHT) {
-            return configured;
-        }
-        return Math.max(configured, getBaseWeaponDamage(attacker.getItemInHand()));
-    }
 
     private double getWeaponDamage(ItemStack item) {
         if (item == null || item.getType() == Material.AIR) {
@@ -494,17 +318,5 @@ public final class AttackController {
             return 4.0D;
         }
         return 1.0D;
-    }
-
-    private boolean isFacing(LivingEntity attacker, Player target) {
-        Vector direction = attacker.getEyeLocation().getDirection().normalize();
-        Vector toTarget = target.getLocation().clone().add(0.0, target.getEyeHeight() * 0.65, 0.0).toVector()
-                .subtract(attacker.getEyeLocation().toVector());
-        if (toTarget.lengthSquared() < 0.0001) {
-            return true;
-        }
-        double dot = direction.dot(toTarget.normalize());
-        double minDot = Math.cos(Math.toRadians(bot.getSettings().getMaxAngle()));
-        return dot >= minDot;
     }
 }

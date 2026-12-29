@@ -1,6 +1,6 @@
 name: AllianceBots
 main: ru.alliancemc.alliancebots.AllianceBotsPlugin
-version: 1.0.0
+version: 1.0.0-r25
 author: AllianceMC
 depend:
   - Citizens
@@ -8,10 +8,10 @@ softdepend:
   - BuildFFA
   - TAB
 commands:
-  clipbot:
-    description: Controls Citizens clip bots.
-    usage: /clipbot
-    aliases: [bot, alliancebot, alliancebots]
+  bot:
+    description: Controls Citizens FFA bots.
+    usage: /bot
+    aliases: [clipbot, alliancebot, alliancebots]
 permissions:
   alliancebots.admin:
     description: Full access to AllianceBots.
@@ -20,8 +20,11 @@ permissions:
       alliancebots.create: true
       alliancebots.control: true
   alliancebots.create:
-    description: Create and remove clip bots.
+    description: Create and remove FFA bots.
     default: op
   alliancebots.control:
-    description: Control and configure clip bots.
+    description: Control and configure FFA bots.
+    default: op
+  alliancebots.inventory.admin:
+    description: Open and edit AllianceBot inventories with Shift + right click.
     default: op

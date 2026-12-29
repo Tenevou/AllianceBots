@@ -8,14 +8,12 @@ public final class BotSettings {
     private double swingRange;
     private double hitRange;
     private double movementSpeed;
-    private double damage;
     private int cpsMin;
     private int cpsMax;
     private boolean smoothRotation;
     private double maxYawChangePerTick;
     private double maxPitchChangePerTick;
     private boolean requireLineOfSight;
-    private double maxAngle;
     private boolean respectNoDamageTicks;
     private boolean knockbackEnabled;
     private String knockbackMode;
@@ -26,8 +24,6 @@ public final class BotSettings {
     private int navigationPauseTicks;
     private boolean sprint;
     private boolean invulnerable;
-    private double stopDistance;
-    private int targetLostTimeoutTicks;
     private double preferredDistance;
     private double tooCloseDistance;
     private double maximumHealth;
@@ -40,14 +36,12 @@ public final class BotSettings {
         settings.swingRange = config.getDouble("defaults.swing-range", 4.0);
         settings.hitRange = config.getDouble("defaults.hit-range", 2.0);
         settings.movementSpeed = config.getDouble("defaults.movement-speed", 1.0);
-        settings.damage = config.getDouble("defaults.damage", 1.0);
         settings.cpsMin = config.getInt("defaults.cps.min", 8);
         settings.cpsMax = config.getInt("defaults.cps.max", 12);
         settings.smoothRotation = config.getBoolean("defaults.rotation.smooth", true);
         settings.maxYawChangePerTick = config.getDouble("defaults.rotation.max-yaw-change-per-tick", 25.0);
         settings.maxPitchChangePerTick = config.getDouble("defaults.rotation.max-pitch-change-per-tick", 18.0);
         settings.requireLineOfSight = config.getBoolean("defaults.attack.require-line-of-sight", true);
-        settings.maxAngle = config.getDouble("defaults.attack.max-angle", 45.0);
         settings.respectNoDamageTicks = config.getBoolean("defaults.attack.respect-no-damage-ticks", true);
         settings.knockbackEnabled = config.getBoolean("defaults.knockback.enabled", true);
         settings.knockbackMode = config.getString("defaults.knockback.mode", "VANILLA");
@@ -57,9 +51,7 @@ public final class BotSettings {
         settings.knockbackMaxVertical = config.getDouble("defaults.knockback.max-vertical", 0.4);
         settings.navigationPauseTicks = config.getInt("defaults.knockback.navigation-pause-ticks", 5);
         settings.sprint = config.getBoolean("defaults.bot.sprint", true);
-        settings.invulnerable = config.getBoolean("defaults.bot.invulnerable", true);
-        settings.stopDistance = config.getDouble("defaults.bot.stop-distance", 1.2);
-        settings.targetLostTimeoutTicks = config.getInt("defaults.bot.target-lost-timeout-ticks", 100);
+        settings.invulnerable = config.getBoolean("fight.health.invulnerable", false);
         settings.preferredDistance = config.getDouble("fight.preferred-distance", 2.4);
         settings.tooCloseDistance = config.getDouble("fight.too-close-distance", 1.2);
         settings.maximumHealth = config.getDouble("fight.health.maximum", 20.0);
@@ -75,14 +67,12 @@ public final class BotSettings {
         settings.swingRange = swingRange;
         settings.hitRange = hitRange;
         settings.movementSpeed = movementSpeed;
-        settings.damage = damage;
         settings.cpsMin = cpsMin;
         settings.cpsMax = cpsMax;
         settings.smoothRotation = smoothRotation;
         settings.maxYawChangePerTick = maxYawChangePerTick;
         settings.maxPitchChangePerTick = maxPitchChangePerTick;
         settings.requireLineOfSight = requireLineOfSight;
-        settings.maxAngle = maxAngle;
         settings.respectNoDamageTicks = respectNoDamageTicks;
         settings.knockbackEnabled = knockbackEnabled;
         settings.knockbackMode = knockbackMode;
@@ -93,8 +83,6 @@ public final class BotSettings {
         settings.navigationPauseTicks = navigationPauseTicks;
         settings.sprint = sprint;
         settings.invulnerable = invulnerable;
-        settings.stopDistance = stopDistance;
-        settings.targetLostTimeoutTicks = targetLostTimeoutTicks;
         settings.preferredDistance = preferredDistance;
         settings.tooCloseDistance = tooCloseDistance;
         settings.maximumHealth = maximumHealth;
@@ -108,14 +96,12 @@ public final class BotSettings {
         swingRange = key.getDouble("swing-range", defaults.swingRange);
         hitRange = key.getDouble("hit-range", defaults.hitRange);
         movementSpeed = key.getDouble("movement-speed", defaults.movementSpeed);
-        damage = key.getDouble("damage", defaults.damage);
         cpsMin = key.getInt("cps-min", defaults.cpsMin);
         cpsMax = key.getInt("cps-max", defaults.cpsMax);
         smoothRotation = key.getBoolean("rotation-smooth", defaults.smoothRotation);
         maxYawChangePerTick = key.getDouble("max-yaw-change-per-tick", defaults.maxYawChangePerTick);
         maxPitchChangePerTick = key.getDouble("max-pitch-change-per-tick", defaults.maxPitchChangePerTick);
         requireLineOfSight = key.getBoolean("require-line-of-sight", defaults.requireLineOfSight);
-        maxAngle = key.getDouble("max-angle", defaults.maxAngle);
         respectNoDamageTicks = key.getBoolean("respect-no-damage-ticks", defaults.respectNoDamageTicks);
         knockbackEnabled = key.getBoolean("knockback-enabled", defaults.knockbackEnabled);
         knockbackMode = key.getString("knockback-mode", defaults.knockbackMode);
@@ -126,8 +112,6 @@ public final class BotSettings {
         navigationPauseTicks = key.getInt("navigation-pause-ticks", defaults.navigationPauseTicks);
         sprint = key.getBoolean("sprint", defaults.sprint);
         invulnerable = key.getBoolean("invulnerable", defaults.invulnerable);
-        stopDistance = key.getDouble("stop-distance", defaults.stopDistance);
-        targetLostTimeoutTicks = key.getInt("target-lost-timeout-ticks", defaults.targetLostTimeoutTicks);
         preferredDistance = key.getDouble("preferred-distance", defaults.preferredDistance);
         tooCloseDistance = key.getDouble("too-close-distance", defaults.tooCloseDistance);
         maximumHealth = key.getDouble("maximum-health", defaults.maximumHealth);
@@ -141,14 +125,12 @@ public final class BotSettings {
         key.setDouble("swing-range", swingRange);
         key.setDouble("hit-range", hitRange);
         key.setDouble("movement-speed", movementSpeed);
-        key.setDouble("damage", damage);
         key.setInt("cps-min", cpsMin);
         key.setInt("cps-max", cpsMax);
         key.setBoolean("rotation-smooth", smoothRotation);
         key.setDouble("max-yaw-change-per-tick", maxYawChangePerTick);
         key.setDouble("max-pitch-change-per-tick", maxPitchChangePerTick);
         key.setBoolean("require-line-of-sight", requireLineOfSight);
-        key.setDouble("max-angle", maxAngle);
         key.setBoolean("respect-no-damage-ticks", respectNoDamageTicks);
         key.setBoolean("knockback-enabled", knockbackEnabled);
         key.setString("knockback-mode", knockbackMode);
@@ -159,8 +141,6 @@ public final class BotSettings {
         key.setInt("navigation-pause-ticks", navigationPauseTicks);
         key.setBoolean("sprint", sprint);
         key.setBoolean("invulnerable", invulnerable);
-        key.setDouble("stop-distance", stopDistance);
-        key.setInt("target-lost-timeout-ticks", targetLostTimeoutTicks);
         key.setDouble("preferred-distance", preferredDistance);
         key.setDouble("too-close-distance", tooCloseDistance);
         key.setDouble("maximum-health", maximumHealth);
@@ -173,12 +153,10 @@ public final class BotSettings {
         swingRange = Math.max(0.1, swingRange);
         hitRange = Math.max(0.1, Math.min(hitRange, swingRange));
         movementSpeed = Math.max(0.05, movementSpeed);
-        damage = Math.max(0.0, damage);
         cpsMin = Math.max(1, cpsMin);
         cpsMax = Math.max(cpsMin, cpsMax);
         maxYawChangePerTick = Math.max(1.0, maxYawChangePerTick);
         maxPitchChangePerTick = Math.max(1.0, maxPitchChangePerTick);
-        maxAngle = Math.max(1.0, Math.min(180.0, maxAngle));
         if (knockbackMode == null || (!"VANILLA".equalsIgnoreCase(knockbackMode) && !"CUSTOM".equalsIgnoreCase(knockbackMode))) {
             knockbackMode = "VANILLA";
         }
@@ -188,8 +166,6 @@ public final class BotSettings {
         knockbackVertical = Math.max(0.0, knockbackVertical);
         knockbackExtraHorizontal = Math.max(0.0, knockbackExtraHorizontal);
         knockbackMaxVertical = Math.max(0.0, knockbackMaxVertical);
-        stopDistance = Math.max(0.1, stopDistance);
-        targetLostTimeoutTicks = Math.max(1, targetLostTimeoutTicks);
         preferredDistance = Math.max(0.1, preferredDistance);
         tooCloseDistance = Math.max(0.1, tooCloseDistance);
         maximumHealth = Math.max(1.0, maximumHealth);
@@ -204,8 +180,6 @@ public final class BotSettings {
     public void setHitRange(double hitRange) { this.hitRange = hitRange; normalize(); }
     public double getMovementSpeed() { return movementSpeed; }
     public void setMovementSpeed(double movementSpeed) { this.movementSpeed = movementSpeed; normalize(); }
-    public double getDamage() { return damage; }
-    public void setDamage(double damage) { this.damage = damage; normalize(); }
     public int getCpsMin() { return cpsMin; }
     public void setCpsMin(int cpsMin) { this.cpsMin = cpsMin; normalize(); }
     public int getCpsMax() { return cpsMax; }
@@ -216,7 +190,6 @@ public final class BotSettings {
     public double getMaxPitchChangePerTick() { return maxPitchChangePerTick; }
     public void setMaxPitchChangePerTick(double maxPitchChangePerTick) { this.maxPitchChangePerTick = maxPitchChangePerTick; normalize(); }
     public boolean isRequireLineOfSight() { return requireLineOfSight; }
-    public double getMaxAngle() { return maxAngle; }
     public boolean isRespectNoDamageTicks() { return respectNoDamageTicks; }
     public boolean isKnockbackEnabled() { return knockbackEnabled; }
     public String getKnockbackMode() { return knockbackMode; }
@@ -234,9 +207,6 @@ public final class BotSettings {
     public boolean isSprint() { return sprint; }
     public boolean isInvulnerable() { return invulnerable; }
     public void setInvulnerable(boolean invulnerable) { this.invulnerable = invulnerable; }
-    public double getStopDistance() { return stopDistance; }
-    public void setStopDistance(double stopDistance) { this.stopDistance = stopDistance; normalize(); }
-    public int getTargetLostTimeoutTicks() { return targetLostTimeoutTicks; }
     public double getPreferredDistance() { return preferredDistance; }
     public void setPreferredDistance(double preferredDistance) { this.preferredDistance = preferredDistance; normalize(); }
     public double getTooCloseDistance() { return tooCloseDistance; }

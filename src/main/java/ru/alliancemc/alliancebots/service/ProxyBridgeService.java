@@ -2,6 +2,11 @@ package ru.alliancemc.alliancebots.service;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.charset.StandardCharsets;
 import net.citizensnpcs.api.CitizensAPI;
 import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
@@ -12,6 +17,10 @@ public final class ProxyBridgeService {
     private final AllianceBotsPlugin plugin;
     private BukkitTask task;
     private String channel;
+    private volatile int latest;
+    private org.bukkit.scheduler.BukkitTask heartbeat;
+    private boolean publishing;
+    private boolean warned;
 
     public ProxyBridgeService(AllianceBotsPlugin plugin) {
         this.plugin = plugin;
@@ -32,10 +41,37 @@ public final class ProxyBridgeService {
             public void run() {
                 sendUpdate();
             }
-        }, interval, interval);
+        }, 1L, Math.min(interval, 100));
+        if (plugin.getConfig().getBoolean("proxy-bridge.local-heartbeat", true)) {
+            publishing = true;
+            heartbeat = Bukkit.getScheduler().runTaskTimerAsynchronously(plugin, () -> publish(), 20L, 40L);
+        }
     }
 
-    public void stop() {
+    // The proxy can read this even when Bukkit has no player to carry plugin messages.
+    private synchronized void publish() {
+        if (!publishing) return;
+        Path folder = plugin.getDataFolder().toPath();
+        try {
+            Path temp = folder.resolve("online.tmp");
+            Files.write(temp, String.valueOf(latest).getBytes(StandardCharsets.US_ASCII));
+            Files.move(temp, folder.resolve("online.txt"), StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE);
+            warned = false;
+        } catch (IOException ex) {
+            if (!warned) plugin.getLogger().warning("Cannot publish bot count: " + ex.getMessage());
+            warned = true;
+        }
+    }
+
+    public synchronized void stop() {
+        if (heartbeat != null) {
+            heartbeat.cancel();
+            latest = 0;
+            publish();
+            publishing = false;
+            heartbeat = null;
+        }
         if (task != null) {
             task.cancel();
             task = null;
@@ -47,6 +83,7 @@ public final class ProxyBridgeService {
                 // The server can already be disconnecting players during disable.
             }
             Bukkit.getMessenger().unregisterOutgoingPluginChannel(plugin, channel);
+            channel = null;
         }
     }
 
@@ -58,6 +95,7 @@ public final class ProxyBridgeService {
     }
 
     private void sendUpdate(int botOnline) {
+        latest = botOnline;
         Player carrier = findCarrier();
         if (carrier == null) {
             return;
