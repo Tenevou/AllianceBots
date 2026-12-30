@@ -237,7 +237,9 @@ public final class BuildFfaIntegration {
             previous.update(true, false);
             return false;
         }
-        return isRegisteredPlacedBlock(target) || registerPlacedBlock(target, item.getType(), player);
+        if (isRegisteredPlacedBlock(target) || registerPlacedBlock(target, item.getType(), player)) return true;
+        previous.update(true, false);
+        return false;
     }
 
     public boolean isRegisteredPlacedBlock(Block block) {

@@ -143,6 +143,7 @@ public final class FightBotController {
         observeGroundSafetyState(tick, observedEntity);
         if (bot.getState() == BotState.KNOCKBACK) {
             jumpLanding = null;
+            resetLeg();
             clearRoute("knockback");
             cancelTap();
             cancelTower();
@@ -205,6 +206,7 @@ public final class FightBotController {
             }
         }
         if (bot.isInitialSpawnExitActive()) {
+            resetLeg();
             Entity entity = bot.getNPC().getEntity();
             if (entity != null) {
                 moveFromSpawn(entity, null);
@@ -228,6 +230,7 @@ public final class FightBotController {
             bot.setTarget(target);
         }
         if (target == null) {
+            resetLeg();
             if (!bot.isTargetLocked() && bot.getTargetUuid() != null) bot.setTarget(null);
             if (routeProgressTargetId != null) {
                 clearRoute("no-target");
@@ -258,6 +261,7 @@ public final class FightBotController {
 
         patrolGoal = null;
         Entity controlled = bot.getNPC().getEntity();
+        if (controlled instanceof Player && followGroup((Player) controlled, target, tick)) return;
         if (!isConstructionEnabled() && (hasConstructionAction() || bot.getState() == BotState.STUCK_ANALYSIS)) {
             resumeNormalMovement(target, tick, "construction-disabled");
             return;
@@ -377,7 +381,7 @@ public final class FightBotController {
             targetRefreshTicks--;
             return current;
         }
-        targetRefreshTicks = 10;
+        targetRefreshTicks = 9 + Math.floorMod(bot.getNPC().getId() - (int) currentTick, 10);
         Player nearest = findNearestTarget();
         if (nearest == null) {
             return current;
@@ -414,7 +418,7 @@ public final class FightBotController {
         // Citizens can hide its NPCs from the Bukkit player list.
         List<Player> candidates = new ArrayList<Player>(entity.getWorld().getPlayers());
         if (plugin != null && bot.isAttackOtherBots()) {
-            for (ClipBotTrait other : plugin.getBotManager().snapshot()) {
+            for (ClipBotTrait other : plugin.getBotManager().opponents(bot)) {
                 NPC npc = other.getNPC();
                 if (other != bot && npc != null && npc.isSpawned() && npc.getEntity() instanceof Player
                         && !candidates.contains(npc.getEntity())) candidates.add((Player) npc.getEntity());
@@ -509,6 +513,141 @@ public final class FightBotController {
         }
         return range;
     }
+
+    private GroupPaths.Field field;
+    private GroupPaths.Cell legStart, legEnd;
+    private int legTicks, pillarY = -1;
+    private long waitSince;
+    private java.util.UUID chaseId;
+
+    private void resetLeg() {
+        legStart = legEnd = null;
+        pillarY = -1;
+        legTicks = 0;
+    }
+
+    private boolean placeRouteBlock(Player player, Block block) {
+        if (block.getType().isSolid()) return true;
+        if (player.getLocation().distanceSquared(block.getLocation().add(.5, .5, .5)) > 9) return false;
+        if (block.getType() != Material.AIR) return false;
+        int slot = findBuildBlockSlot(player, Material.WOOL);
+        if (slot < 0) return false;
+        ItemStack stack = player.getInventory().getItem(slot);
+        if (stack == null || stack.getType() != Material.WOOL) return false;
+        int old = player.getInventory().getHeldItemSlot();
+        try {
+            if (slot < 9) player.getInventory().setHeldItemSlot(slot);
+            if (!AllianceBotsPlugin.getInstance().getBuildFfaIntegration().placeBotBlock(player, block, stack)) return false;
+            consumeBuildBlock(player, slot);
+            PlayerAnimation.ARM_SWING.play(player);
+            return true;
+        } finally {
+            player.getInventory().setHeldItemSlot(old);
+            bot.syncBotInventory(player);
+            bot.syncHeldItem();
+        }
+    }
+
+    private boolean failedLeg() {
+        field.reject(legStart, legEnd);
+        resetLeg();
+        return true;
+    }
+
+    private boolean followGroup(Player p, Player target, long tick) {
+        Location here = p.getLocation();
+        Location goal = target.getLocation();
+        AllianceBotsPlugin plugin = AllianceBotsPlugin.getInstance();
+        if (!target.getUniqueId().equals(chaseId) || field != null && field.world != p.getWorld()) {
+            chaseId = target.getUniqueId();
+            resetLeg();
+        }
+        if (here.distanceSquared(goal) < 7 && Math.abs(here.getY()-goal.getY()) < 1.45) {
+            resetLeg();
+            if (p.isOnGround() && !plugin.getBotManager().combatTurn(target, bot.getNPC().getId())) return true;
+            return false;
+        }
+        if (plugin.getBuildFfaIntegration().isPlayerInSpawn(p)
+                || plugin.getBuildFfaIntegration().isPlayerInSpawn(target)) {
+            resetLeg();
+            return false;
+        }
+        boolean ground = p.isOnGround();
+        if (legEnd != null && (++legTicks > 110 || here.getY() < Math.min(legStart.y, legEnd.y)-1
+                || legStart.distanceSquared(here) > 225)) return failedLeg();
+        // Ground can stay true while the back of the hitbox is still on the previous ledge.
+        if (legEnd != null && ground && here.getBlockX() == legEnd.x && here.getBlockZ() == legEnd.z
+                && Math.abs(here.getX()-legEnd.x-.5) < .31 && Math.abs(here.getZ()-legEnd.z-.5) < .31
+                && here.clone().subtract(0,.1,0).getBlock().getType().isSolid()) resetLeg();
+        if (legEnd == null) {
+            if (!ground) return false;
+            field = plugin.getBotManager().paths.request(target);
+            if (field == null) return false;
+            legStart = new GroupPaths.Cell(here);
+            if (legStart.equals(field.goal)) return false;
+            legEnd = field.step(legStart);
+            if (legEnd == null) {
+                if (waitSince == 0) waitSince = tick;
+                if (tick - waitSince > 38) return false;
+                steerTo(p, new Location(p.getWorld(), legStart.x+.5, legStart.y, legStart.z+.5), .18, false);
+                return true;
+            }
+            waitSince = 0;
+            if (bot.getNPC().getNavigator().isNavigating()) stopNavigation();
+            cancelTap();
+            bot.setState(BotState.SPRINTING);
+            setSprinting(p, true);
+            rotationController.lookAtDirection(new Vector(legEnd.x-legStart.x, 0, legEnd.z-legStart.z), false);
+        }
+
+        int dx = Integer.signum(legEnd.x-legStart.x), dz = Integer.signum(legEnd.z-legStart.z);
+        int length = legStart.range(legEnd);
+        Location destination = new Location(p.getWorld(), legEnd.x+.5, legEnd.y, legEnd.z+.5);
+        if (pillarY >= 0) {
+            if (here.getY() >= pillarY+1) {
+                if (!placeRouteBlock(p, p.getWorld().getBlockAt(legStart.x, pillarY, legStart.z))) return failedLeg();
+                pillarY = -1;
+            } else if (ground && legTicks > 2) pillarY = -1;
+            steerTo(p, new Location(p.getWorld(), legStart.x+.5, here.getY(), legStart.z+.5), .15, false);
+            return true;
+        }
+        if (!ground) {
+            steerTo(p, destination, .30, false);
+            return true;
+        }
+
+        int feet = here.getBlockY();
+        // A leader may have raised the landing while this bot was in transit.
+        while (destination.getY() < legEnd.y+8 && destination.getBlock().getType().isSolid()) {
+            destination.add(0, 1, 0);
+        }
+        if (length == 1 && destination.getY() > feet+1) {
+            Location center = new Location(p.getWorld(), legStart.x+.5, feet, legStart.z+.5);
+            boolean ready = center.distanceSquared(here) < .035;
+            if (ready) pillarY = feet;
+            steerTo(p, center, .2, ready);
+            return true;
+        }
+        // Start a stair one cell before a cliff, reducing the next vertical climb.
+        if (length == 1 && destination.getY() == feet && field.uphill(legEnd)
+                && destination.clone().add(0, 2, 0).getBlock().isEmpty()
+                && placeRouteBlock(p, destination.getBlock())) destination.add(0, 1, 0);
+        if (length > 3) {
+            int progress = (here.getBlockX()-legStart.x)*dx + (here.getBlockZ()-legStart.z)*dz;
+            int index = Math.max(1, progress+1);
+            if (index < length) {
+                Block support = p.getWorld().getBlockAt(legStart.x+dx*index, legStart.y-1, legStart.z+dz*index);
+                if (!placeRouteBlock(p, support)) return failedLeg();
+                destination = support.getLocation().add(.5, 1, .5);
+            }
+        }
+        if (!destination.clone().subtract(0,1,0).getBlock().getType().isSolid()) return failedLeg();
+        if (destination.getY() > feet+1) return failedLeg();
+        boolean jump = destination.getY() > feet || (length > 1 && length <= 3 && horizontalDistance(here,destination) > 1.1);
+        steerTo(p, destination, jump ? .30 : .27, jump);
+        return true;
+    }
+
 
     private void move(Player target) {
         Entity entity = bot.getNPC().getEntity();

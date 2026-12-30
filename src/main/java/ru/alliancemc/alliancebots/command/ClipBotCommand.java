@@ -207,6 +207,40 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
         final String armorColorCopy = "none".equalsIgnoreCase(String.valueOf(armorColorName)) ? null : armorColorName;
         String targetPart = targetName == null ? "" : " Target: &e" + targetName + "&a.";
         String armorPart = armorColorCopy == null ? "" : " Armor: &e" + armorColorCopy + "&a.";
+        if (joinIntervalMinutes <= 0 && count > 4) {
+            final int generation = massQueueGeneration;
+            final List<NPC> created = new ArrayList<>();
+            final Location fallback = spawn.clone();
+            new org.bukkit.scheduler.BukkitRunnable() {
+                public void run() {
+                    if (generation != massQueueGeneration) {
+                        cancel();
+                        return;
+                    }
+                    Location active = plugin.getBuildFfaIntegration().getCurrentSpawn();
+                    if (active == null) active = fallback;
+                    int limit = Math.min(count, created.size()+3);
+                    long deadline = System.nanoTime()+4000000L;
+                    while (created.size() < limit && plugin.getBotManager().count() < plugin.getMaximumBots()
+                            && plugin.getBuildFfaIntegration().isFfaWorld(active.getWorld())) {
+                        created.add(spawnMassBot(active, botVsBot, reservedNames.get(created.size()), difficultyCopy,
+                                targetUuidCopy, lockedTargetCopy, armorColorCopy));
+                        if (System.nanoTime() >= deadline) break;
+                    }
+                    if (created.size() == count || plugin.getBotManager().count() >= plugin.getMaximumBots()
+                            || !plugin.getBuildFfaIntegration().isFfaWorld(active.getWorld())) {
+                        cancel();
+                        scheduleGradualRemoval(created, minutes);
+                        CitizensAPI.getNPCRegistry().saveToStore();
+                        plugin.getProxyBridgeService().sendUpdate();
+                        msg().send(sender, "&aSpawned &e" + created.size() + " &a" + difficultyCopy.name()
+                                + " FFA bots " + durationText(minutes) + "&a." + targetPart + armorPart);
+                    }
+                }
+            }.runTaskTimer(plugin, 1L, 1L);
+            msg().send(sender, "&aQueued &e" + count + " &aFFA bots.");
+            return;
+        }
         if (joinIntervalMinutes <= 0) {
             List<NPC> created = new ArrayList<NPC>();
             for (int i = 0; i < count; i++) {

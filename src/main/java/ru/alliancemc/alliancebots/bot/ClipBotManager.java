@@ -15,7 +15,28 @@ public final class ClipBotManager {
     private final Set<ClipBotTrait> bots = new LinkedHashSet<ClipBotTrait>();
     private BukkitTask task;
     private long tick;
+    final GroupPaths paths = new GroupPaths();
     private int searches;
+    private java.util.Map<java.util.UUID, Integer> melee = new java.util.HashMap<>();
+    private java.util.Map<java.util.UUID, Integer> lastMelee = new java.util.HashMap<>();
+
+    // Share melee work only among bots already in reach of the same victim.
+    boolean combatTurn(org.bukkit.entity.Player target, int id) {
+        java.util.UUID key = target.getUniqueId();
+        melee.merge(key, 1, Integer::sum);
+        int period = 1 + lastMelee.getOrDefault(key, 0) / 20;
+        return (tick + id) % period == 0;
+    }
+    private final java.util.Map<String, List<ClipBotTrait>> teams = new java.util.HashMap<>();
+
+    List<ClipBotTrait> opponents(ClipBotTrait bot) {
+        String color = bot.getArmorColorName();
+        return teams.computeIfAbsent(color, key -> {
+            List<ClipBotTrait> list = new ArrayList<>();
+            for (ClipBotTrait other : bots) if (!bot.isSameArmorTeam(other)) list.add(other);
+            return list;
+        });
+    }
 
     // Bound the amount of synchronous terrain work when a whole group spawns.
     boolean reserveSearch() {
@@ -36,18 +57,13 @@ public final class ClipBotManager {
             @Override
             public void run() {
                 tick++;
-                if (tick == 200 || tick == 600) {
-                    for (ClipBotTrait bot : snapshot()) {
-                        Entity entity = bot.getNPC().getEntity();
-                        plugin.getLogger().info("FFA " + bot.getNPC().getName() + " running=" + bot.isRunning()
-                                + " difficulty=" + bot.getDifficulty() + " vsBots=" + bot.isAttackOtherBots()
-                                + " location=" + (entity == null ? "despawned" : entity.getWorld().getName() + " "
-                                + entity.getLocation().getBlockX() + "," + entity.getLocation().getBlockY() + ","
-                                + entity.getLocation().getBlockZ()) + " target=" + (bot.getTargetUuid() != null)
-                                + " swordSlot=" + bot.getBotInventory().findWeaponSlot());
-                    }
-                }
+                java.util.Map<java.util.UUID, Integer> reuse = lastMelee;
+                lastMelee = melee;
+                melee = reuse;
+                melee.clear();
+                teams.clear();
                 searches = 0;
+                paths.advance(tick);
                 for (ClipBotTrait bot : snapshot()) {
                     bot.tick(tick);
                 }
