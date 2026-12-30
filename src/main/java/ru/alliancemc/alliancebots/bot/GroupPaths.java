@@ -7,6 +7,9 @@ import org.bukkit.entity.Player;
 
 /** Main-thread incremental A*. Every completed path is also a set of reusable suffixes. */
 final class GroupPaths {
+    // The highest approaches on Pumpkin need over 30 wool from a 64-block kit.
+    static final int CLIMB = 40;
+    static final int DROP = 24;
     private static final int[] DX = {1, -1, 0, 0}, DZ = {0, 0, 1, -1};
     private final Map<UUID, Field> fields = new LinkedHashMap<>();
     private long tick;
@@ -30,10 +33,13 @@ final class GroupPaths {
         if (field == null || goal.getWorld() != field.world ||
                 (tick - field.created > 15 && field.goal.distanceSquared(goal) > 6)) {
             if (field == null && fields.size() >= 12) return null;
-            int y = goal.getBlockY();
-            for (int drop = 0; drop <= 4; drop++, y--) {
+            int y = (int) Math.ceil(goal.getY() - 0.001);
+            for (int drop = 0; drop <= DROP; drop++, y--) {
                 if (solid(goal.getWorld(), goal.getBlockX(), y - 1, goal.getBlockZ())) {
-                    field = new Field(goal.getWorld(), new Cell(goal.getBlockX(), y, goal.getBlockZ()), tick);
+                    ru.alliancemc.alliancebots.service.BuildFfaIntegration ffa =
+                            ru.alliancemc.alliancebots.AllianceBotsPlugin.getInstance().getBuildFfaIntegration();
+                    field = new Field(goal.getWorld(), new Cell(goal.getBlockX(), y, goal.getBlockZ()), tick,
+                            ffa.getVoidHeight(goal.getWorld()), ffa.getMaxBuildY(goal.getWorld()));
                     fields.put(id, field);
                     break;
                 }
@@ -85,6 +91,7 @@ final class GroupPaths {
         final World world;
         final Cell goal;
         final long created;
+        final int minFeet, maxBuild;
         long used;
         private final Map<Cell, Cell> next = new HashMap<>();
         private final Map<Cell, Long> retry = new HashMap<>();
@@ -94,15 +101,26 @@ final class GroupPaths {
         private final Map<Cell, Integer> costs = new HashMap<>();
         private Cell start;
 
-        Field(World w, Cell goal, long now) {
+        Field(World w, Cell goal, long now, int minFeet, int maxBuild) {
+            this.minFeet = minFeet;
+            this.maxBuild = maxBuild;
             this.world = w;
             this.goal = goal;
             created = now;
         }
 
+        // A two-block ceiling can prevent jumping onto the exact target cell.
+        // Leave the final hit and its line-of-sight check to AttackController.
+        boolean reached(Cell at) {
+            if (at.equals(goal)) return true;
+            return at.range(goal) == 1 && Math.abs(at.y-goal.y) <= 1
+                    && floor(goal.x,goal.y+2,goal.z)
+                    && !floor(at.x,Math.max(at.y,goal.y)+1,at.z);
+        }
+
         Cell step(Cell from) {
             Cell to = next.get(from);
-            if (to == null && !from.equals(goal) && !from.equals(start)
+            if (to == null && !reached(from) && !from.equals(start)
                     && retry.getOrDefault(from, 0L) <= tick && waiting.size() < 200) waiting.add(from);
             return to;
         }
@@ -127,7 +145,7 @@ final class GroupPaths {
 
         void advance(long deadline) {
             for (int count = 0; count < 320 && System.nanoTime() < deadline; count++) {
-                if (open.isEmpty() || costs.size() >= 6500) {
+                if (open.isEmpty() || costs.size() >= 12000) {
                     if (start != null) retry.put(start, tick + 60);
                     start = null;
                     open.clear();
@@ -143,7 +161,7 @@ final class GroupPaths {
                 }
                 Node n = open.poll();
                 if (n.cost != costs.get(n.at)) continue;
-                if (n.at.equals(goal) || next.containsKey(n.at)) {
+                if (reached(n.at) || next.containsKey(n.at)) {
                     for (; n.prev != null; n = n.prev) next.put(n.prev.at, n.at);
                     start = null;
                     open.clear();
@@ -161,32 +179,53 @@ final class GroupPaths {
             for (int d = 1; d <= 12; d++) {
                 int x = a.x + dx*d, z = a.z + dz*d;
                 if (!world.isChunkLoaded(x >> 4, z >> 4)) return;
+                // A ledge may have air underneath it. Look at the goal level
+                // separately so a walkable lower floor does not hide a roof.
+                if (d == 1 && goal.y > y+1 && goal.y <= y+CLIMB+2) {
+                    int highest = Math.min(Math.min(goal.y+2, maxBuild+2), y+CLIMB);
+                    for (int level = Math.max(y+2,goal.y-2); level <= highest; level++) {
+                        if (!floor(x,level-1,z) || floor(x,level,z) || floor(x,level+1,z)
+                                || floor(x,level+2,z)) continue;
+                        int j = y+2;
+                        while (j <= level+2 && !floor(a.x,j,a.z)) j++;
+                        if (j > level+2) offer(n, new Cell(x,level,z), 1);
+                    }
+                }
                 int h = y;
                 if (floor(x, y, z)) {
-                    while (h <= y + 7 && floor(x, h, z)) h++;
-                    if (h > y + 7 || (d > 1 && h > y + 1)) return;
+                    while (h <= y + CLIMB && floor(x, h, z)) h++;
+                    if (h > y + CLIMB || (d > 1 && h > y + 1)) return;
                 } else {
-                    while (h >= y - 3 && !floor(x, h - 1, z)) h--;
-                    if (h < y - 3) {
+                    int lowest = Math.max(minFeet, y - (d == 1 ? DROP : 3));
+                    while (h >= lowest && !floor(x, h - 1, z)) h--;
+                    if (h >= lowest && h < y-3 && !floor(x,y,z) && !floor(x,y+1,z)) {
+                        offer(n, new Cell(x,h,z), d);
+                    }
+                    if (h < lowest || h < y - 3) {
                         if (floor(x, y+1, z) || floor(x, y+2, z)) return;
                         continue;
                     }
                 }
-                if (floor(x, h+1, z)) return;
+                if (h < minFeet || (d > 3 && y-1 > maxBuild)
+                        || (h > y+1 && h-2 > maxBuild) || floor(x, h+1, z)) return;
                 for (int j = h+2; j <= y+1; j++) if (floor(x, j, z)) return;
                 if (d <= 3 && (h > y || d > 1)) {
                     for (int j = y+2; j <= Math.max(y+3, h+2); j++) if (floor(a.x, j, a.z)) return;
                     if (floor(x, h+2, z)) return;
                 }
-                Cell to = new Cell(x, h, z);
-                if (to.equals(blocked.get(a))) return;
-                int cost = n.cost + 10*d + Math.abs(h-y)*3 + Math.max(0, h-y-1)*32
-                        + (d > 3 ? 18*(d-1) : d > 1 ? 6 : 0);
-                if (cost < costs.getOrDefault(to, Integer.MAX_VALUE)) {
-                    costs.put(to, cost);
-                    open.add(new Node(to, n, cost, goal));
-                }
+                offer(n, new Cell(x,h,z), d);
                 return;
+            }
+        }
+
+        private void offer(Node n, Cell to, int d) {
+            if (to.equals(blocked.get(n.at))) return;
+            int rise = to.y - n.at.y;
+            int cost = n.cost + 10*d + Math.abs(rise)*3 + Math.max(0, rise-1)*32
+                    + (d > 3 ? 18*(d-1) : d > 1 ? 6 : 0);
+            if (cost < costs.getOrDefault(to, Integer.MAX_VALUE)) {
+                costs.put(to, cost);
+                open.add(new Node(to, n, cost, goal));
             }
         }
     }

@@ -411,24 +411,25 @@ public final class FightBotController {
             return null;
         }
         double maxDistance = getTargetSearchRange(entity);
-        double bestDistance = maxDistance * maxDistance;
+        double bestDistance = Double.POSITIVE_INFINITY;
         double bestPlatformDistance = bestDistance;
         Player best = null;
         Player bestPlatform = null;
         // Citizens can hide its NPCs from the Bukkit player list.
-        List<Player> candidates = new ArrayList<Player>(entity.getWorld().getPlayers());
+        Location origin = entity.getLocation();
+        java.util.Set<Player> candidates = new java.util.LinkedHashSet<>(entity.getWorld().getPlayers());
         if (plugin != null && bot.isAttackOtherBots()) {
             for (ClipBotTrait other : plugin.getBotManager().opponents(bot)) {
                 NPC npc = other.getNPC();
-                if (other != bot && npc != null && npc.isSpawned() && npc.getEntity() instanceof Player
-                        && !candidates.contains(npc.getEntity())) candidates.add((Player) npc.getEntity());
+                if (other != bot && npc != null && npc.isSpawned() && npc.getEntity() instanceof Player)
+                    candidates.add((Player) npc.getEntity());
             }
         }
         for (Player player : candidates) {
-            if (!isValidTarget(player, maxDistance)) {
-                continue;
-            }
-            double distance = entity.getLocation().distanceSquared(player.getLocation());
+            if (player.getWorld() != origin.getWorld()) continue;
+            double distance = origin.distanceSquared(player.getLocation());
+            // Only a closer candidate can replace an unprotected target.
+            if (distance >= bestDistance || !isValidTarget(player, maxDistance)) continue;
             boolean platformTarget = plugin != null && plugin.getBuildFfaIntegration().isPlayerInSpawn(player);
             if (platformTarget) {
                 if (distance < bestPlatformDistance) {
@@ -485,16 +486,14 @@ public final class FightBotController {
             if (!npcTarget && plugin.getBuildFfaIntegration().isVanished(player)) {
                 return false;
             }
-            if (npcTarget && plugin.getConfig().getBoolean("fight.bot-vs-bot.ignore-spawn-bots-until-exit", true)
-                    && plugin.getBuildFfaIntegration().isPlayerInSpawn(player)) {
-                return false;
-            }
-            if (plugin.getBuildFfaIntegration().isPlayerInSpawn(player)
-                    && !canChaseSpawnPlatformTarget(entity, player, plugin)) {
-                return false;
+            if (plugin.getBuildFfaIntegration().isPlayerInSpawn(player)) {
+                if (npcTarget && plugin.getConfig().getBoolean("fight.bot-vs-bot.ignore-spawn-bots-until-exit", true))
+                    return false;
+                if (!canChaseSpawnPlatformTarget(entity, player, plugin)) return false;
             }
         }
-        return ignoreDistance || entity.getLocation().distanceSquared(player.getLocation()) <= maxDistance * maxDistance;
+        // Detection spans the playable column. Combat still measures full 3D reach.
+        return ignoreDistance || horizontalDistance(entity.getLocation(), player.getLocation()) <= maxDistance;
     }
 
     private boolean isDamageableGameMode(Player player) {
@@ -517,12 +516,14 @@ public final class FightBotController {
     private GroupPaths.Field field;
     private GroupPaths.Cell legStart, legEnd;
     private int legTicks, pillarY = -1;
+    private boolean landingOnPillar;
     private long waitSince;
     private java.util.UUID chaseId;
 
     private void resetLeg() {
         legStart = legEnd = null;
         pillarY = -1;
+        landingOnPillar = false;
         legTicks = 0;
     }
 
@@ -573,8 +574,8 @@ public final class FightBotController {
             return false;
         }
         boolean ground = p.isOnGround();
-        if (legEnd != null && (++legTicks > 110 || here.getY() < Math.min(legStart.y, legEnd.y)-1
-                || legStart.distanceSquared(here) > 225)) return failedLeg();
+        if (legEnd != null && (++legTicks > 110 + 10 * Math.max(0, legEnd.y-legStart.y-7) || here.getY() < Math.min(legStart.y, legEnd.y)-1
+                || Math.abs(legStart.x+.5-here.getX()) > 14 || Math.abs(legStart.z+.5-here.getZ()) > 14)) return failedLeg();
         // Ground can stay true while the back of the hitbox is still on the previous ledge.
         if (legEnd != null && ground && here.getBlockX() == legEnd.x && here.getBlockZ() == legEnd.z
                 && Math.abs(here.getX()-legEnd.x-.5) < .31 && Math.abs(here.getZ()-legEnd.z-.5) < .31
@@ -583,12 +584,12 @@ public final class FightBotController {
             if (!ground) return false;
             field = plugin.getBotManager().paths.request(target);
             if (field == null) return false;
-            legStart = new GroupPaths.Cell(here);
-            if (legStart.equals(field.goal)) return false;
+            legStart = new GroupPaths.Cell(here.getBlockX(), (int) Math.ceil(here.getY()-.001), here.getBlockZ());
+            if (field.reached(legStart)) return false;
             legEnd = field.step(legStart);
             if (legEnd == null) {
                 if (waitSince == 0) waitSince = tick;
-                if (tick - waitSince > 38) return false;
+                if (tick - waitSince > 80) return false;
                 steerTo(p, new Location(p.getWorld(), legStart.x+.5, legStart.y, legStart.z+.5), .18, false);
                 return true;
             }
@@ -607,23 +608,32 @@ public final class FightBotController {
             if (here.getY() >= pillarY+1) {
                 if (!placeRouteBlock(p, p.getWorld().getBlockAt(legStart.x, pillarY, legStart.z))) return failedLeg();
                 pillarY = -1;
+                landingOnPillar = true;
+                legTicks = 0;
             } else if (ground && legTicks > 2) pillarY = -1;
             steerTo(p, new Location(p.getWorld(), legStart.x+.5, here.getY(), legStart.z+.5), .15, false);
             return true;
         }
         if (!ground) {
+            // Moving towards the floating ledge at the apex walks off the new
+            // wool block. Stay above it until the server confirms ground contact.
+            if (landingOnPillar) destination = new Location(p.getWorld(), legStart.x+.5, here.getY(), legStart.z+.5);
             steerTo(p, destination, .30, false);
             return true;
         }
 
-        int feet = here.getBlockY();
+        landingOnPillar = false;
+        int feet = (int) Math.ceil(here.getY()-.001);
         // A leader may have raised the landing while this bot was in transit.
-        while (destination.getY() < legEnd.y+8 && destination.getBlock().getType().isSolid()) {
+        while (destination.getY() < legEnd.y+GroupPaths.CLIMB && destination.getBlock().getType().isSolid()) {
             destination.add(0, 1, 0);
         }
         if (length == 1 && destination.getY() > feet+1) {
+            if (feet > field.maxBuild || feet-legStart.y >= GroupPaths.CLIMB
+                    || GroupPaths.solid(p.getWorld(),legStart.x,feet+2,legStart.z)
+                    || GroupPaths.solid(p.getWorld(),legStart.x,feet+3,legStart.z)) return failedLeg();
             Location center = new Location(p.getWorld(), legStart.x+.5, feet, legStart.z+.5);
-            boolean ready = center.distanceSquared(here) < .035;
+            boolean ready = horizontalDistance(center, here) < .18;
             if (ready) pillarY = feet;
             steerTo(p, center, .2, ready);
             return true;

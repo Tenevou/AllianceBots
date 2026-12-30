@@ -510,6 +510,21 @@ public class ClipBotTrait extends Trait {
         this.spawnLocation = spawnLocation == null ? null : spawnLocation.clone();
     }
 
+    // Citizens cross-world teleport registers the NPC as an online player on 1.8.
+    // Recreate only the entity so Silex keeps using the NPC damage callback.
+    public boolean moveToFfaLocation(Location location) {
+        location.getWorld().loadChunk(location.getBlockX() >> 4, location.getBlockZ() >> 4);
+        if (npc.isSpawned()) {
+            if (npc.getEntity().getWorld().equals(location.getWorld())) {
+                npc.teleport(location, org.bukkit.event.player.PlayerTeleportEvent.TeleportCause.PLUGIN);
+                return true;
+            }
+            if (fightController != null) fightController.stop();
+            if (!npc.despawn()) return false;
+        }
+        return npc.spawn(location);
+    }
+
     public void respawn() {
         ensureReady();
         if (retired || removed || npc == null) {
@@ -524,16 +539,10 @@ public class ClipBotTrait extends Trait {
             deathInProgress = false;
             return;
         }
-        // Citizens defers spawning on unloaded chunks until a player visits.
-        location.getWorld().loadChunk(location.getBlockX() >> 4, location.getBlockZ() >> 4);
-        if (npc.isSpawned()) {
-            npc.teleport(location, org.bukkit.event.player.PlayerTeleportEvent.TeleportCause.PLUGIN);
-        } else {
-            if (!npc.spawn(location)) {
-                running = running || deathInProgress;
-                deathInProgress = false;
-                return;
-            }
+        if (!moveToFfaLocation(location)) {
+            running = running || deathInProgress;
+            deathInProgress = false;
+            return;
         }
         if (npc.getEntity() instanceof LivingEntity) {
             LivingEntity living = (LivingEntity) npc.getEntity();
@@ -616,9 +625,10 @@ public class ClipBotTrait extends Trait {
                 && plugin.getConfig().getBoolean("fight.ffa.follow-current-map-spawn", true)
                 && !deathInProgress
                 && shouldTeleportToCurrentFfaSpawn(player, currentSpawn, spawnChanged, plugin)) {
-            currentSpawn.getWorld().loadChunk(currentSpawn.getBlockX() >> 4, currentSpawn.getBlockZ() >> 4);
-            npc.teleport(currentSpawn, org.bukkit.event.player.PlayerTeleportEvent.TeleportCause.PLUGIN);
+            if (!moveToFfaLocation(currentSpawn)) return;
             applyLoadout();
+            beginInitialSpawnExit();
+            return;
         }
         applyPassiveFfaHeal(player, plugin);
         refreshFfaAppearance(player, plugin);
@@ -682,8 +692,7 @@ public class ClipBotTrait extends Trait {
         lastFfaSpawnSignature = signature;
         spawnLocation = currentSpawn.clone();
         if (teleportIfSpawned && npc != null && npc.isSpawned()) {
-            currentSpawn.getWorld().loadChunk(currentSpawn.getBlockX() >> 4, currentSpawn.getBlockZ() >> 4);
-            npc.teleport(currentSpawn, org.bukkit.event.player.PlayerTeleportEvent.TeleportCause.PLUGIN);
+            moveToFfaLocation(currentSpawn);
         }
         return changed;
     }

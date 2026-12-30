@@ -77,7 +77,12 @@ public final class BuildFfaIntegration {
             Object result = method.invoke(null, player);
             return result instanceof Boolean && (Boolean) result;
         } catch (Exception ignored) {
-            return player.getLocation().getY() > getMaxBuildY(player.getWorld()) + 15;
+            Location spawn = getCurrentSpawn();
+            Location at = player.getLocation();
+            return spawn != null && at.getWorld().equals(spawn.getWorld())
+                    && at.getY() >= spawn.getBlockY() - 2
+                    && Math.abs(at.getBlockX() - spawn.getBlockX()) <= 10
+                    && Math.abs(at.getBlockZ() - spawn.getBlockZ()) <= 10;
         }
     }
 

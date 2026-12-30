@@ -36,7 +36,7 @@ public final class GroupPathsTest {
         GroupPaths group = new GroupPaths();
         Cell start = new Cell(0, 70, 0), jump = new Cell(3, 70, 0), end = new Cell(12, 70, 0);
         for (Cell c : new Cell[]{start, jump, end}) solid.add(new Cell(c.x, 69, c.z));
-        GroupPaths.Field field = group.new Field(w, end, 0);
+        GroupPaths.Field field = group.new Field(w, end, 0, 20, 85);
         for (int i = 0; i < 175; i++) check(field.step(start) == null);
         field.advance(Long.MAX_VALUE);
         check(jump.equals(field.step(start)));
@@ -49,9 +49,35 @@ public final class GroupPathsTest {
         solid.clear();
         for (int y = 69; y <= 73; y++) solid.add(new Cell(1, y, 0));
         Cell cliff = new Cell(1, 74, 0);
-        field = group.new Field(w, cliff, 0);
+        field = group.new Field(w, cliff, 0, 20, 85);
         field.step(start);
         field.advance(Long.MAX_VALUE);
         check(cliff.equals(field.step(start)));
+        solid.clear();
+        solid.add(new Cell(0, 69, 0));
+        solid.add(new Cell(1, 69, 0));
+        solid.add(new Cell(1, 81, 0));
+        Cell roof = new Cell(1, 82, 0);
+        field = group.new Field(w, roof, 0, 20, 80);
+        field.step(start);
+        field.advance(Long.MAX_VALUE);
+        check(roof.equals(field.step(start)));
+        field = group.new Field(w, roof, 0, 20, 79);
+        field.step(start);
+        field.advance(Long.MAX_VALUE);
+        check(field.step(start) == null);
+        field = group.new Field(w, start, 0, 20, 85);
+        field.step(roof);
+        field.advance(Long.MAX_VALUE);
+        check(start.equals(field.step(roof)));
+        field = group.new Field(w, start, 0, 71, 85);
+        field.step(roof);
+        field.advance(Long.MAX_VALUE);
+        check(field.step(roof) == null);
+        solid.add(new Cell(1, 84, 0));
+        field = group.new Field(w, roof, 0, 20, 85);
+        check(field.reached(new Cell(0, 81, 0)));
+        check(!field.reached(new Cell(0, 80, 0)));
+        check(!field.reached(new Cell(0, 81, 1)));
     }
 }

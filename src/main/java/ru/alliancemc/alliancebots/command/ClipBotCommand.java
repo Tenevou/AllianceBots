@@ -397,10 +397,9 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
             msg().send(sender, "&cTeleport is only available in BuildFFA.");
             return;
         }
-        if (bot.getNPC().isSpawned()) {
-            bot.getNPC().teleport(location, org.bukkit.event.player.PlayerTeleportEvent.TeleportCause.PLUGIN);
-        } else {
-            bot.getNPC().spawn(location);
+        if (!bot.moveToFfaLocation(location)) {
+            msg().send(sender, "&cCould not teleport bot.");
+            return;
         }
         msg().send(sender, "&aTeleported bot to you.");
     }
