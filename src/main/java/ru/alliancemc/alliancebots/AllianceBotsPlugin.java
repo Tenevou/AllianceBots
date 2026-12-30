@@ -20,7 +20,7 @@ import ru.alliancemc.alliancebots.service.BuildFfaIntegration;
 import ru.alliancemc.alliancebots.service.ProxyBridgeService;
 
 public final class AllianceBotsPlugin extends JavaPlugin {
-    public static final String BUILD_REVISION = "ffa-r28";
+    public static final String BUILD_REVISION = "ffa-r29";
     private static AllianceBotsPlugin instance;
 
     private BotSettings defaults;

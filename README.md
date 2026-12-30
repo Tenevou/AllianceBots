@@ -4,7 +4,11 @@
 
     mvn clean package
 
-Готовый файл находится в target/AllianceBots-1.0.0-r28.jar. Для запуска сервера используйте Citizens из серверной сборки. Файл в libs служит для компиляции.
+Готовый файл находится в target/AllianceBots-1.0.0-r29.jar. Для запуска сервера используйте Citizens из серверной сборки. Файл в libs служит для компиляции.
+
+## r29
+
+Импульс и урон фаерболов рассчитывает MmcFireball в SilexSpigot из fireball.yml. Нужна сборка ядра с поддержкой silex-fireball-damage (AllianceMC-Ru/SilexSpigot, начиная с ed23718). Без неё NPC не получают импульс.
 
 ## r28
 

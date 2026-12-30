@@ -790,11 +790,44 @@ public class ClipBotTrait extends Trait {
         }
     }
 
+    private boolean receivingBlast;
+
+    public boolean isReceivingBlast() {
+        return receivingBlast;
+    }
+
+    // Silex calls this once, after its radius and exposure checks. NPCs have no
+    // BuildFFA session, so only the damage/protection step belongs to this plugin.
+    private boolean receiveBlast(org.bukkit.entity.Fireball ball, Double damage) {
+        if (receivingBlast || retired || removed || deathInProgress || !running || npc == null
+                || !npc.isSpawned() || !(npc.getEntity() instanceof Player)) return false;
+        Player player = (Player) npc.getEntity();
+        AllianceBotsPlugin plugin = AllianceBotsPlugin.getInstance();
+        if (player.isDead() || player.getWorld() != ball.getWorld()
+                || !plugin.getBuildFfaIntegration().isFfaWorld(player.getWorld())
+                || plugin.getBuildFfaIntegration().isPlayerInSpawn(player)) return false;
+        if (ball.getShooter() instanceof Player) {
+            Player shooter = (Player) ball.getShooter();
+            if (!shooter.isOnline() || shooter.isDead() || shooter.getWorld() != player.getWorld()
+                    || plugin.getBuildFfaIntegration().isPlayerInSpawn(shooter)) return false;
+        }
+        receivingBlast = true;
+        try {
+            handleDamage(ball);
+            if (damage > 0) player.damage(damage);
+            return !deathInProgress && npc.isSpawned() && npc.getEntity() == player;
+        } finally {
+            receivingBlast = false;
+        }
+    }
+
     private void configurePlayerMetadata(Player player) {
         AllianceBotsPlugin plugin = AllianceBotsPlugin.getInstance();
         if (plugin == null || player == null) {
             return;
         }
+        java.util.function.BiPredicate<org.bukkit.entity.Fireball, Double> handler = this::receiveBlast;
+        player.setMetadata("silex-fireball-damage", new FixedMetadataValue(plugin, handler));
         player.setMetadata("alliancebots", new FixedMetadataValue(plugin, true));
         player.setMetadata("AllianceBotsNPC", new FixedMetadataValue(plugin, true));
         player.setMetadata("NPC", new FixedMetadataValue(plugin, true));

@@ -8,6 +8,7 @@ import org.bukkit.util.Vector;
 public final class KnockbackController {
     private final ClipBotTrait bot;
     private int pauseTicks;
+    private boolean inFlight;
 
     public KnockbackController(ClipBotTrait bot) {
         this.bot = bot;
@@ -25,8 +26,9 @@ public final class KnockbackController {
         bot.getNPC().getNavigator().setPaused(true);
         pauseTicks = bot.getSettings().getNavigationPauseTicks();
         // Silex sends its own delayed impulse. Never stack melee velocity on top.
-        if (damager instanceof org.bukkit.entity.Fireball) {
-            pauseTicks = 12;
+        inFlight = damager instanceof org.bukkit.entity.Fireball;
+        if (inFlight) {
+            pauseTicks = 1;
         } else if (bot.getSettings().isCustomKnockback() && damager != null) {
             Vector direction = entity.getLocation().toVector().subtract(damager.getLocation().toVector());
             direction.setY(0.0);
@@ -54,6 +56,8 @@ public final class KnockbackController {
             return false;
         }
         if (bot.getNPC() != null && bot.getNPC().isSpawned()) {
+            if (inFlight && !bot.getNPC().getEntity().isOnGround()) return false;
+            inFlight = false;
             bot.getNPC().getNavigator().setPaused(false);
         }
         return true;
