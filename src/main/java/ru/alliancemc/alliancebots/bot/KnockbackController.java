@@ -24,7 +24,10 @@ public final class KnockbackController {
         bot.getNPC().getNavigator().cancelNavigation();
         bot.getNPC().getNavigator().setPaused(true);
         pauseTicks = bot.getSettings().getNavigationPauseTicks();
-        if (bot.getSettings().isCustomKnockback() && damager != null) {
+        // Silex sends its own delayed impulse. Never stack melee velocity on top.
+        if (damager instanceof org.bukkit.entity.Fireball) {
+            pauseTicks = 12;
+        } else if (bot.getSettings().isCustomKnockback() && damager != null) {
             Vector direction = entity.getLocation().toVector().subtract(damager.getLocation().toVector());
             direction.setY(0.0);
             if (direction.lengthSquared() > 0.0001) {

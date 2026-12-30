@@ -4,6 +4,10 @@ import net.citizensnpcs.api.CitizensAPI;
 import net.citizensnpcs.api.event.NPCDamageByEntityEvent;
 import net.citizensnpcs.api.event.NPCDamageEvent;
 import net.citizensnpcs.api.npc.NPC;
+import org.bukkit.Location;
+import org.bukkit.util.Vector;
+import org.bukkit.entity.LargeFireball;
+import org.bukkit.event.entity.ExplosionPrimeEvent;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.LivingEntity;
 import org.bukkit.entity.Player;
@@ -173,6 +177,57 @@ public final class ClipBotListener implements Listener {
         }, delay);
     }
 
+    // Citizens NPCs have no BuildFFA player session or client to consume Silex velocity packets.
+    // Apply one server-side impulse per successful prime, never once per damage callback.
+    private Player blastVictim;
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onBlast(ExplosionPrimeEvent event) {
+        if (!(event.getEntity() instanceof LargeFireball) || !(event.getRadius() > 0)) return;
+        Fireball ball = (Fireball) event.getEntity();
+        if (!plugin.getBuildFfaIntegration().isFfaWorld(ball.getWorld())) return;
+        if (ball.getShooter() instanceof Player) {
+            Player shooter = (Player) ball.getShooter();
+            if (!shooter.isOnline() || shooter.isDead() || shooter.getWorld() != ball.getWorld()
+                    || plugin.getBuildFfaIntegration().isPlayerInSpawn(shooter)) return;
+        }
+        Location origin = ball.getLocation();
+        for (ClipBotTrait bot : plugin.getBotManager().snapshot()) {
+            NPC npc = bot.getNPC();
+            if (npc == null || !npc.isSpawned() || !(npc.getEntity() instanceof Player)) continue;
+            Player player = (Player) npc.getEntity();
+            if (player.getWorld() != ball.getWorld() || player.getLocation().distanceSquared(origin) > 25) continue;
+            if (bot.isRetired() || player.isDead() || plugin.getBuildFfaIntegration().isPlayerInSpawn(player)) continue;
+            Vector offset = player.getLocation().add(0, 0.9, 0).subtract(origin).toVector();
+            double strength = 1 - offset.length() / 4;
+            if (strength <= 0 || !exposed(origin, offset)) continue;
+            Vector push = offset.clone().setY(0);
+            if (push.lengthSquared() < 0.01) push = ball.getVelocity().setY(0);
+            if (push.lengthSquared() > 0.001) push.normalize().multiply(0.5274 * 1.32 * strength);
+            push.setY(0.3614 * (1 + 0.32 * strength));
+            bot.handleDamage(ball);
+            player.setVelocity(push);
+            Player previous = blastVictim;
+            blastVictim = player;
+            try {
+                player.damage(4 * strength);
+            } finally {
+                blastVictim = previous;
+            }
+        }
+    }
+
+    private boolean exposed(Location origin, Vector offset) {
+        int steps = (int) Math.ceil(offset.length() * 4);
+        if (steps < 2) return true;
+        Location point = origin.clone();
+        Vector step = offset.clone().multiply(1.0 / steps);
+        for (int i = 1; i < steps; i++) {
+            if (point.add(step).getBlock().getType().isOccluding()) return false;
+        }
+        return true;
+    }
+
     private boolean shouldCancelFightDamage(NPCDamageEvent event, ClipBotTrait bot) {
         if (!event.getNPC().isSpawned()
                 || !(event.getNPC().getEntity() instanceof Player)) {
@@ -182,6 +237,8 @@ public final class ClipBotListener implements Listener {
         if (plugin.getBuildFfaIntegration().isPlayerInSpawn(botPlayer)) {
             return true;
         }
+        if (event.getCause() == EntityDamageEvent.DamageCause.CUSTOM && botPlayer == blastVictim) return false;
+        if (event.getEvent() != null && isBotBlast(event.getEvent())) return true;
         if (plugin.getConfig().getBoolean("fight.health.cancel-bedwars-fireball-damage", true)
                 && isExternalFireballDamage(event)) {
             return true;
@@ -210,8 +267,16 @@ public final class ClipBotListener implements Listener {
         if (plugin.getBuildFfaIntegration().isPlayerInSpawn(botPlayer)) {
             return true;
         }
+        if (event.getCause() == EntityDamageEvent.DamageCause.CUSTOM && botPlayer == blastVictim) return false;
+        if (isBotBlast(event)) return true;
         return plugin.getConfig().getBoolean("fight.health.cancel-bedwars-fireball-damage", true)
                 && isExternalFireballDamage(event);
+    }
+
+    private boolean isBotBlast(EntityDamageEvent event) {
+        return event instanceof EntityDamageByEntityEvent
+                && ((EntityDamageByEntityEvent) event).getDamager() instanceof LargeFireball
+                && plugin.getBuildFfaIntegration().isFfaWorld(event.getEntity().getWorld());
     }
 
     private Entity getDamageSource(EntityDamageEvent event) {

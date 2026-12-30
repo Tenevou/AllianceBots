@@ -5,7 +5,7 @@
 
     <groupId>ru.alliancemc</groupId>
     <artifactId>AllianceBots</artifactId>
-    <version>1.0.0-r26</version>
+    <version>1.0.0-r27</version>
     <packaging>jar</packaging>
 
     <name>AllianceBots</name>

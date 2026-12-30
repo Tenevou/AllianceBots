@@ -270,8 +270,13 @@ public class ClipBotTrait extends Trait {
 
     public void handleDamage(Entity damager) {
         ensureReady();
-        if (damager instanceof Player && isDamageableGameMode((Player) damager)) {
-            lastDamagerUuid = damager.getUniqueId();
+        Entity source = damager;
+        if (damager instanceof org.bukkit.entity.Fireball) {
+            Object shooter = ((org.bukkit.entity.Fireball) damager).getShooter();
+            if (shooter instanceof Player) source = (Player) shooter;
+        }
+        if (source instanceof Player && isDamageableGameMode((Player) source)) {
+            lastDamagerUuid = source.getUniqueId();
             lastDamagerMillis = System.currentTimeMillis();
         }
         fightController.enterKnockback(damager);
