@@ -85,8 +85,23 @@ public class ClipBotTrait extends Trait {
         }
     }
 
+    private static final int MAX_NO_DAMAGE_TICKS = 20;
+    private int lastMeleeTick;
+    private boolean hasMeleeHit;
+
+    // Citizens can decrement noDamageTicks twice per server tick on 1.8.
+    public boolean isMeleeProtected(int tick) {
+        return hasMeleeHit && Integer.compareUnsigned(tick - lastMeleeTick, MAX_NO_DAMAGE_TICKS / 2) < 0;
+    }
+
+    public void recordMeleeHit(int tick) {
+        lastMeleeTick = tick;
+        hasMeleeHit = true;
+    }
+
     @Override
     public void onSpawn() {
+        hasMeleeHit = false;
         if (retired) {
             hideRetiredNpc();
             return;
@@ -96,6 +111,7 @@ public class ClipBotTrait extends Trait {
         // spawns wait one tick. Our own respawn equips immediately and supersedes it.
         final int generation = ++loadoutGeneration;
         final Entity spawned = npc.getEntity();
+        if (spawned instanceof Player) ((Player) spawned).setMaximumNoDamageTicks(MAX_NO_DAMAGE_TICKS);
         Bukkit.getScheduler().runTask(AllianceBotsPlugin.getInstance(), () -> {
             if (generation == loadoutGeneration && !retired && !removed && npc.isSpawned()
                     && npc.getEntity() == spawned) applyLoadout();

@@ -76,6 +76,29 @@ public final class ClipBotManager {
         }, 1L, 1L);
     }
 
+    // The order of repeating Bukkit tasks can change. Use the same tick for
+    // attacks processed before and after the bot AI task.
+    private static final java.lang.reflect.Field SERVER_TICK = findServerTick();
+
+    private static java.lang.reflect.Field findServerTick() {
+        try {
+            return Class.forName("net.minecraft.server.v1_8_R3.MinecraftServer").getField("currentTick");
+        } catch (ReflectiveOperationException ignored) {
+            return null;
+        }
+    }
+
+    public int currentTick() {
+        if (SERVER_TICK != null) {
+            try {
+                return SERVER_TICK.getInt(null);
+            } catch (IllegalAccessException ignored) {
+                // Use the manager clock on other server implementations.
+            }
+        }
+        return (int) tick;
+    }
+
     public void stop() {
         if (task != null) {
             task.cancel();

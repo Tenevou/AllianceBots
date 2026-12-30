@@ -249,7 +249,6 @@ fight:
     maximum: 20.0
     invulnerable: false
     cancel-bedwars-fireball-damage: true
-    cancel-incoming-during-no-damage-ticks: false
     auto-respawn: true
     respawn-delay-ticks: 40
   difficulty:

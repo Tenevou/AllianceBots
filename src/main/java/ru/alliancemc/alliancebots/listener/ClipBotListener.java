@@ -189,9 +189,8 @@ public final class ClipBotListener implements Listener {
                 && isExternalFireballDamage(event)) {
             return true;
         }
-        if (plugin.getConfig().getBoolean("fight.health.cancel-incoming-during-no-damage-ticks", false)
-                && botPlayer.getNoDamageTicks() > 0
-                && event.getCause() == EntityDamageEvent.DamageCause.ENTITY_ATTACK) {
+        if (event.getCause() == EntityDamageEvent.DamageCause.ENTITY_ATTACK
+                && bot.isMeleeProtected(plugin.getBotManager().currentTick())) {
             return true;
         }
         if (event instanceof NPCDamageByEntityEvent) {
@@ -214,9 +213,21 @@ public final class ClipBotListener implements Listener {
             return true;
         }
         if (event.getCause() == EntityDamageEvent.DamageCause.CUSTOM && bot.isReceivingBlast()) return false;
+        if (event.getCause() == EntityDamageEvent.DamageCause.ENTITY_ATTACK
+                && bot.isMeleeProtected(plugin.getBotManager().currentTick())) return true;
         if (isBotBlast(event)) return true;
         return plugin.getConfig().getBoolean("fight.health.cancel-bedwars-fireball-damage", true)
                 && isExternalFireballDamage(event);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void recordMeleeHit(EntityDamageByEntityEvent event) {
+        if (event.getCause() != EntityDamageEvent.DamageCause.ENTITY_ATTACK
+                || !(event.getEntity() instanceof Player) || event.getFinalDamage() <= 0.0D) return;
+        NPC npc = CitizensAPI.getNPCRegistry().getNPC(event.getEntity());
+        if (npc != null && npc.hasTrait(ClipBotTrait.class)) {
+            npc.getTrait(ClipBotTrait.class).recordMeleeHit(plugin.getBotManager().currentTick());
+        }
     }
 
     private boolean isBotBlast(EntityDamageEvent event) {
