@@ -213,9 +213,9 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
                 created.add(spawnMassBot(spawn, botVsBot, reservedNames.get(i), difficultyCopy,
                         targetUuidCopy, lockedTargetCopy, armorColorCopy));
             }
+            scheduleGradualRemoval(created, minutes);
             CitizensAPI.getNPCRegistry().saveToStore();
             plugin.getProxyBridgeService().sendUpdate();
-            scheduleGradualRemoval(created, minutes);
             msg().send(sender, "&aSpawned &e" + created.size() + " &a" + difficultyCopy.name()
                     + " FFA bots " + durationText(minutes) + "&a. Bot-vs-bot: &e" + botVsBot
                     + "&a." + targetPart + armorPart);
@@ -243,9 +243,9 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
                     if (!plugin.getBuildFfaIntegration().isFfaWorld(active.getWorld())) return;
                     NPC npc = spawnMassBot(active, botVsBotCopy, nameCopy, difficultyCopy,
                             targetUuidCopy, lockedTargetCopy, armorColorCopy);
+                    scheduleGradualRemoval(Arrays.asList(npc), minutesCopy);
                     CitizensAPI.getNPCRegistry().saveToStore();
                     plugin.getProxyBridgeService().sendUpdate();
-                    scheduleGradualRemoval(Arrays.asList(npc), minutesCopy);
                 }
             }, (long) index * joinIntervalMinutes * 60L * 20L);
         }
@@ -254,17 +254,12 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
                 + botVsBot + "&a." + targetPart + armorPart);
     }
 
-    private NPC createBot(String name, Location location) {
-        NPC npc = CitizensAPI.getNPCRegistry().createNPC(EntityType.PLAYER, name);
-        npc.addTrait(ClipBotTrait.class);
-        npc.spawn(location);
-        return npc;
-    }
-
     private NPC spawnMassBot(Location spawn, boolean botVsBot, String name, BotDifficulty difficulty,
                              UUID targetUuid, boolean lockedTarget, String armorColorName) {
-        NPC npc = createBot(uniqueBotName(name), spawn);
-        ClipBotTrait bot = npc.getTrait(ClipBotTrait.class);
+        // Configure the trait before spawning. start() uses the respawn path,
+        // which equips the kit after Citizens finishes restoring the inventory.
+        NPC npc = CitizensAPI.getNPCRegistry().createNPC(EntityType.PLAYER, uniqueBotName(name));
+        ClipBotTrait bot = npc.getOrAddTrait(ClipBotTrait.class);
         bot.setArmorColorName(armorColorName);
         bot.setDifficulty(difficulty == null ? BotDifficulty.HARD : difficulty);
         bot.setAttackOtherBots(botVsBot);
@@ -284,23 +279,10 @@ public final class ClipBotCommand implements CommandExecutor, TabCompleter {
         long baseDelay = Math.max(1, minutes) * 60L * 20L;
         int minStagger = Math.max(1, plugin.getConfig().getInt("mass.leave-stagger-min-ticks", 20));
         int maxStagger = Math.max(minStagger, plugin.getConfig().getInt("mass.leave-stagger-max-ticks", 70));
-        final int removalGeneration = massQueueGeneration;
-        long offset = 0L;
-        for (final NPC npc : bots) {
-            offset += minStagger + random.nextInt(Math.max(1, maxStagger - minStagger + 1));
-            plugin.getServer().getScheduler().runTaskLater(plugin, new Runnable() {
-                @Override
-                public void run() {
-                    if (removalGeneration != massQueueGeneration) {
-                        return;
-                    }
-                    if (npc != null && isFfaBot(npc)) {
-                        destroyBot(npc, Bukkit.getConsoleSender(), true);
-                        CitizensAPI.getNPCRegistry().saveToStore();
-                        plugin.getProxyBridgeService().sendUpdate();
-                    }
-                }
-            }, baseDelay + offset);
+        long deadline = System.currentTimeMillis() + baseDelay * 50L;
+        for (NPC npc : bots) {
+            deadline += 50L * (minStagger + random.nextInt(Math.max(1, maxStagger - minStagger + 1)));
+            npc.getTrait(ClipBotTrait.class).setExpiresAt(deadline);
         }
     }
 

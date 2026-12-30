@@ -51,6 +51,8 @@ public class ClipBotTrait extends Trait {
     private long lastDamagerMillis;
     private boolean deathInProgress;
     private boolean resumeAfterShutdown;
+    private int loadoutGeneration;
+    private long expiresAt;
     private int ffaSyncTicks;
     private int ffaAppearanceSyncTicks;
     private int ffaPassiveHealTicks;
@@ -90,7 +92,14 @@ public class ClipBotTrait extends Trait {
             return;
         }
         configureNpcMetadata();
-        applyLoadout();
+        // Citizens can run its Inventory trait after this callback. For external
+        // spawns wait one tick. Our own respawn equips immediately and supersedes it.
+        final int generation = ++loadoutGeneration;
+        final Entity spawned = npc.getEntity();
+        Bukkit.getScheduler().runTask(AllianceBotsPlugin.getInstance(), () -> {
+            if (generation == loadoutGeneration && !retired && !removed && npc.isSpawned()
+                    && npc.getEntity() == spawned) applyLoadout();
+        });
         collisionConfiguredPlayer = null;
         if (npc != null && npc.getEntity() instanceof Player) {
             configureEntityCollisions((Player) npc.getEntity());
@@ -122,6 +131,7 @@ public class ClipBotTrait extends Trait {
                 targetUuid = null;
             }
         }
+        expiresAt = key.getLong("expires-at", 0L);
         running = key.getBoolean("enabled", false);
         // Missing mode in legacy Citizens data meant a training NPC.
         retired = !"FIGHT".equalsIgnoreCase(key.getString("mode", ""));
@@ -146,6 +156,7 @@ public class ClipBotTrait extends Trait {
         ensureSettings();
         key.setString("target-uuid", targetUuid == null ? "" : targetUuid.toString());
         key.setBoolean("enabled", !retired && (resumeAfterShutdown || running || (deathInProgress && settings.isAutoRespawn())));
+        key.setLong("expires-at", expiresAt);
         key.setString("mode", retired ? "RETIRED" : "FIGHT");
         key.setString("difficulty", difficulty.name());
         key.setBoolean("debug", debug);
@@ -168,7 +179,22 @@ public class ClipBotTrait extends Trait {
         return retired;
     }
 
+    public void setExpiresAt(long deadline) {
+        expiresAt = deadline;
+    }
+
     public void tick(long tick) {
+        if (!removed && !retired && npc != null && expiresAt > 0 && System.currentTimeMillis() >= expiresAt) {
+            AllianceBotsPlugin plugin = AllianceBotsPlugin.getInstance();
+            if (npc.isSpawned() && npc.getEntity() instanceof Player) {
+                plugin.getBuildFfaIntegration().sendLeaveMessage((Player) npc.getEntity());
+            }
+            markRemoved();
+            npc.destroy(Bukkit.getConsoleSender());
+            net.citizensnpcs.api.CitizensAPI.getNPCRegistry().saveToStore();
+            plugin.getProxyBridgeService().sendUpdate();
+            return;
+        }
         if (removed || retired || !running || npc == null) return;
         // A saved NPC may point to an unloaded chunk on a previous rotation.
         if (!npc.isSpawned()) {
@@ -806,6 +832,7 @@ public class ClipBotTrait extends Trait {
         if (npc == null || !npc.isSpawned() || !(npc.getEntity() instanceof Player)) {
             return;
         }
+        loadoutGeneration++;
         Player player = (Player) npc.getEntity();
         configurePlayerMetadata(player);
         player.setGameMode(GameMode.SURVIVAL);

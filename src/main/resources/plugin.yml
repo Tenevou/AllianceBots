@@ -1,6 +1,6 @@
 name: AllianceBots
 main: ru.alliancemc.alliancebots.AllianceBotsPlugin
-version: 1.0.0-r25
+version: 1.0.0-r26
 author: AllianceMC
 depend:
   - Citizens

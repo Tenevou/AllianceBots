@@ -43,7 +43,8 @@ public final class ClipBotManager {
                                 + " difficulty=" + bot.getDifficulty() + " vsBots=" + bot.isAttackOtherBots()
                                 + " location=" + (entity == null ? "despawned" : entity.getWorld().getName() + " "
                                 + entity.getLocation().getBlockX() + "," + entity.getLocation().getBlockY() + ","
-                                + entity.getLocation().getBlockZ()) + " target=" + (bot.getTargetUuid() != null));
+                                + entity.getLocation().getBlockZ()) + " target=" + (bot.getTargetUuid() != null)
+                                + " swordSlot=" + bot.getBotInventory().findWeaponSlot());
                     }
                 }
                 searches = 0;
