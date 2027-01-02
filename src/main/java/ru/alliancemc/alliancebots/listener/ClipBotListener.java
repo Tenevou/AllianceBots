@@ -10,6 +10,7 @@ import org.bukkit.entity.LivingEntity;
 import org.bukkit.entity.Player;
 import org.bukkit.entity.Fireball;
 import org.bukkit.entity.Projectile;
+import org.bukkit.entity.TNTPrimed;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
@@ -186,7 +187,7 @@ public final class ClipBotListener implements Listener {
         if (event.getCause() == EntityDamageEvent.DamageCause.CUSTOM && bot.isReceivingBlast()) return false;
         if (event.getEvent() != null && isBotBlast(event.getEvent())) return true;
         if (plugin.getConfig().getBoolean("fight.health.cancel-bedwars-fireball-damage", true)
-                && isExternalFireballDamage(event)) {
+                && isExternalFireballDamage(event.getEvent())) {
             return true;
         }
         if (event.getCause() == EntityDamageEvent.DamageCause.ENTITY_ATTACK
@@ -254,22 +255,23 @@ public final class ClipBotListener implements Listener {
         return damager;
     }
 
-    private boolean isExternalFireballDamage(NPCDamageEvent event) {
+    static boolean isExternalFireballDamage(EntityDamageEvent event) {
+        if (event == null) {
+            return false;
+        }
         EntityDamageEvent.DamageCause cause = event.getCause();
-        if (event instanceof NPCDamageByEntityEvent) {
-            NPCDamageByEntityEvent byEntity = (NPCDamageByEntityEvent) event;
-            if (byEntity.getDamager() instanceof Fireball) {
+        if (event instanceof EntityDamageByEntityEvent) {
+            Entity damager = ((EntityDamageByEntityEvent) event).getDamager();
+            // Silex supplies the primed TNT entity as the damager. Keep the
+            // native explosion damage without bypassing the spawn checks.
+            if (damager instanceof TNTPrimed && (cause == EntityDamageEvent.DamageCause.ENTITY_EXPLOSION
+                    || cause == EntityDamageEvent.DamageCause.BLOCK_EXPLOSION)) {
+                return false;
+            }
+            if (damager instanceof Fireball) {
                 return true;
             }
         }
-        return cause == EntityDamageEvent.DamageCause.ENTITY_EXPLOSION
-                || cause == EntityDamageEvent.DamageCause.BLOCK_EXPLOSION
-                || cause == EntityDamageEvent.DamageCause.PROJECTILE
-                || cause == EntityDamageEvent.DamageCause.CUSTOM;
-    }
-
-    private boolean isExternalFireballDamage(EntityDamageEvent event) {
-        EntityDamageEvent.DamageCause cause = event.getCause();
         return cause == EntityDamageEvent.DamageCause.ENTITY_EXPLOSION
                 || cause == EntityDamageEvent.DamageCause.BLOCK_EXPLOSION
                 || cause == EntityDamageEvent.DamageCause.PROJECTILE

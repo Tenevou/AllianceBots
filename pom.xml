@@ -5,7 +5,7 @@
 
     <groupId>ru.alliancemc</groupId>
     <artifactId>AllianceBots</artifactId>
-    <version>1.0.0-r31</version>
+    <version>1.0.0-r32</version>
     <packaging>jar</packaging>
 
     <name>AllianceBots</name>
@@ -36,6 +36,12 @@
             <version>2.0.30-b2960</version>
             <scope>system</scope>
             <systemPath>${project.basedir}/libs/Citizens-2.0.30-b2960.jar</systemPath>
+        </dependency>
+        <dependency>
+            <groupId>junit</groupId>
+            <artifactId>junit</artifactId>
+            <version>4.13.2</version>
+            <scope>test</scope>
         </dependency>
     </dependencies>
 
