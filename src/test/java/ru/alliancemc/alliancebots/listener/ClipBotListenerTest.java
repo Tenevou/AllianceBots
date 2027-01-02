@@ -1,6 +1,8 @@
 package ru.alliancemc.alliancebots.listener;
 
 import org.bukkit.entity.Entity;
+import org.bukkit.entity.Fish;
+import org.bukkit.entity.Arrow;
 import org.bukkit.entity.LargeFireball;
 import org.bukkit.entity.TNTPrimed;
 import org.bukkit.event.entity.EntityDamageByEntityEvent;
@@ -25,6 +27,17 @@ public class ClipBotListenerTest {
         assertTrue(ClipBotListener.isExternalFireballDamage(hit(entity(LargeFireball.class), DamageCause.ENTITY_EXPLOSION)));
         assertTrue(ClipBotListener.isExternalFireballDamage(hit(null, DamageCause.BLOCK_EXPLOSION)));
         assertTrue(ClipBotListener.isExternalFireballDamage(hit(null, DamageCause.CUSTOM)));
+    }
+
+    @Test
+    public void allowsZeroDamageFishingHookButStillFiltersArrows() {
+        EntityDamageByEntityEvent hook = new EntityDamageByEntityEvent(entity(Fish.class),
+                entity(Entity.class), DamageCause.PROJECTILE, 0.0D);
+        assertTrue(ClipBotListener.isFishingHookHit(hook));
+        assertFalse(ClipBotListener.isExternalFireballDamage(hook));
+        EntityDamageByEntityEvent arrow = hit(entity(Arrow.class), DamageCause.PROJECTILE);
+        assertFalse(ClipBotListener.isFishingHookHit(arrow));
+        assertTrue(ClipBotListener.isExternalFireballDamage(arrow));
     }
 
     private static EntityDamageByEntityEvent hit(Entity source, DamageCause cause) {

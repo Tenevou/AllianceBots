@@ -9,6 +9,7 @@ import org.bukkit.entity.Entity;
 import org.bukkit.entity.LivingEntity;
 import org.bukkit.entity.Player;
 import org.bukkit.entity.Fireball;
+import org.bukkit.entity.Fish;
 import org.bukkit.entity.Projectile;
 import org.bukkit.entity.TNTPrimed;
 import org.bukkit.event.EventHandler;
@@ -40,7 +41,7 @@ public final class ClipBotListener implements Listener {
             event.setDamage(0.0D);
             return;
         }
-        bot.handleDamage(event.getDamager());
+        if (!isFishingHookHit(event.getEvent())) bot.handleDamage(event.getDamager());
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = false)
@@ -54,6 +55,7 @@ public final class ClipBotListener implements Listener {
             event.setDamage(0.0D);
             return;
         }
+        if (isFishingHookHit(event.getEvent())) return;
         if (event.getCause() == EntityDamageEvent.DamageCause.FALL) {
             event.setCancelled(true);
             event.setDamage(0.0D);
@@ -113,6 +115,7 @@ public final class ClipBotListener implements Listener {
             event.setDamage(0.0D);
             return;
         }
+        if (isFishingHookHit(event)) return;
         if (event.getCause() == EntityDamageEvent.DamageCause.FALL) {
             event.setCancelled(true);
             event.setDamage(0.0D);
@@ -185,6 +188,7 @@ public final class ClipBotListener implements Listener {
             return true;
         }
         if (event.getCause() == EntityDamageEvent.DamageCause.CUSTOM && bot.isReceivingBlast()) return false;
+        if (isFishingHookHit(event.getEvent())) return isRodShooterInSpawn(event.getEvent());
         if (event.getEvent() != null && isBotBlast(event.getEvent())) return true;
         if (plugin.getConfig().getBoolean("fight.health.cancel-bedwars-fireball-damage", true)
                 && isExternalFireballDamage(event.getEvent())) {
@@ -216,6 +220,7 @@ public final class ClipBotListener implements Listener {
         if (event.getCause() == EntityDamageEvent.DamageCause.CUSTOM && bot.isReceivingBlast()) return false;
         if (event.getCause() == EntityDamageEvent.DamageCause.ENTITY_ATTACK
                 && bot.isMeleeProtected(plugin.getBotManager().currentTick())) return true;
+        if (isFishingHookHit(event)) return isRodShooterInSpawn(event);
         if (isBotBlast(event)) return true;
         return plugin.getConfig().getBoolean("fight.health.cancel-bedwars-fireball-damage", true)
                 && isExternalFireballDamage(event);
@@ -229,6 +234,26 @@ public final class ClipBotListener implements Listener {
         if (npc != null && npc.hasTrait(ClipBotTrait.class)) {
             npc.getTrait(ClipBotTrait.class).recordMeleeHit(plugin.getBotManager().currentTick());
         }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void reactToFishingHook(EntityDamageByEntityEvent event) {
+        if (!isFishingHookHit(event) || !(event.getEntity() instanceof Player)) return;
+        NPC npc = CitizensAPI.getNPCRegistry().getNPC(event.getEntity());
+        if (npc != null && npc.hasTrait(ClipBotTrait.class)) {
+            npc.getTrait(ClipBotTrait.class).handleDamage(event.getDamager());
+        }
+    }
+
+    private boolean isRodShooterInSpawn(EntityDamageEvent event) {
+        Entity source = getDamageSource(event);
+        return source instanceof Player && plugin.getBuildFfaIntegration().isPlayerInSpawn((Player) source);
+    }
+
+    static boolean isFishingHookHit(EntityDamageEvent event) {
+        return event instanceof EntityDamageByEntityEvent
+                && event.getCause() == EntityDamageEvent.DamageCause.PROJECTILE
+                && ((EntityDamageByEntityEvent) event).getDamager() instanceof Fish;
     }
 
     private boolean isBotBlast(EntityDamageEvent event) {
@@ -256,7 +281,7 @@ public final class ClipBotListener implements Listener {
     }
 
     static boolean isExternalFireballDamage(EntityDamageEvent event) {
-        if (event == null) {
+        if (event == null || isFishingHookHit(event)) {
             return false;
         }
         EntityDamageEvent.DamageCause cause = event.getCause();

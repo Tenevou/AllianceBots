@@ -291,6 +291,10 @@ public class ClipBotTrait extends Trait {
             Object shooter = ((org.bukkit.entity.Fireball) damager).getShooter();
             if (shooter instanceof Player) source = (Player) shooter;
         }
+        if (damager instanceof org.bukkit.entity.Fish) {
+            Object shooter = ((org.bukkit.entity.Fish) damager).getShooter();
+            if (shooter instanceof Player) source = (Player) shooter;
+        }
         if (source instanceof Player && isDamageableGameMode((Player) source)) {
             lastDamagerUuid = source.getUniqueId();
             lastDamagerMillis = System.currentTimeMillis();

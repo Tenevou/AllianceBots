@@ -19,7 +19,8 @@ public final class KnockbackController {
         if (entity == null) {
             return;
         }
-        if (entity instanceof Player) {
+        boolean fishingHook = damager instanceof org.bukkit.entity.Fish;
+        if (entity instanceof Player && !fishingHook) {
             PlayerAnimation.HURT.play((Player) entity);
         }
         bot.getNPC().getNavigator().cancelNavigation();
@@ -29,7 +30,7 @@ public final class KnockbackController {
         inFlight = damager instanceof org.bukkit.entity.Fireball;
         if (inFlight) {
             pauseTicks = 1;
-        } else if (bot.getSettings().isCustomKnockback() && damager != null) {
+        } else if (!fishingHook && bot.getSettings().isCustomKnockback() && damager != null) {
             Vector direction = entity.getLocation().toVector().subtract(damager.getLocation().toVector());
             direction.setY(0.0);
             if (direction.lengthSquared() > 0.0001) {
